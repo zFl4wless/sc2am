@@ -21,6 +21,21 @@ from .music_script import MUSIC_SCRIPT
 from .logger import DIAGNOSTIC_HINT
 
 logger = logging.getLogger(__name__)
+_AUTOMATION_DENIED = "(-1743)"
+_NOT_STARTED = "SC2AM_NOT_STARTED:"
+_NOT_STARTED_REPLY = re.compile(r"(?:^|: execution error: )" + _NOT_STARTED)
+
+
+def _music_error_detail(error: str) -> str:
+    if error.rstrip().endswith(_AUTOMATION_DENIED):
+        return (
+            "macOS denied control of Music.app (-1743). Allow the calling app to control "
+            "Music in System Settings > Privacy & Security > Automation."
+        )
+    not_started = _NOT_STARTED_REPLY.search(error)
+    if not_started:
+        error = error[not_started.end() :].removesuffix(" (-2700)")
+    return error.strip().rstrip(".") + "." if error.strip() else ""
 
 
 @dataclass(frozen=True)
@@ -111,15 +126,15 @@ class AppleMusicManager:
                 result = completed
                 error = (completed.stderr or completed.stdout or "Unknown error").strip()
 
-            # Killing open/osascript cannot undo an event already delivered to Music.
-            # Even a nonzero exit can follow a partial import, so do not replay it.
+            if _NOT_STARTED_REPLY.search(error) or error.endswith(_AUTOMATION_DENIED):
+                return False, result, error
+            # Even a nonzero exit can follow a partial mutation, so do not replay it.
             if not read_only:
                 return (
                     False,
                     result,
                     f"{error}. This command was not retried because Music may already have "
-                    "imported the track. Check the Music library and target playlist before "
-                    "repeating the import to avoid duplicates",
+                    "applied the change",
                 )
 
             if attempt < cls._MAX_RETRIES and (result is None or cls._is_retryable_error(error)):
@@ -143,7 +158,10 @@ class AppleMusicManager:
         read_only: bool = False,
     ) -> Tuple[bool, Optional[subprocess.CompletedProcess], str]:
         command = ["osascript", "-e", applescript, *(arguments or [])]
-        return cls._run_command_with_retry(command, operation, read_only=read_only)
+        try:
+            return cls._run_command_with_retry(command, operation, read_only=read_only)
+        except FileNotFoundError:
+            return False, None, f"{_NOT_STARTED} osascript is unavailable. Use SC2AM on macOS."
 
     @classmethod
     def open_file_with_music(cls, file_path: Path) -> Tuple[bool, str]:
@@ -173,15 +191,70 @@ class AppleMusicManager:
         resolved, error = cls._resolve_playlist_name(playlist_name)
         if resolved is None:
             return None, error
+        return cls._resolve_playlist_target(resolved)
+
+    @classmethod
+    def _resolve_playlist_target(
+        cls, name: str, library_id: str = ""
+    ) -> Tuple[Optional[PlaylistTarget], str]:
         try:
-            state = cls._music_state(Path("."), resolved, "", action="resolve")
+            state = cls._music_state(Path("."), name, "", library_id=library_id, action="resolve")
         except Exception as exc:
-            logger.exception("Could not resolve Music playlist")
+            logger.exception("Could not resolve Music playlist", extra={"diagnostic_only": True})
             return None, (
-                f"Could not resolve the target playlist: {exc}. Check Music.app and rerun. "
+                f"Could not resolve playlist '{name}' in Music.app. {_music_error_detail(str(exc))} "
                 f"{DIAGNOSTIC_HINT}"
             )
-        return PlaylistTarget(resolved, state["library"], state["playlist"]), ""
+        return PlaylistTarget(name, state["library"], state["playlist"]), ""
+
+    @classmethod
+    def ensure_playlist(
+        cls, playlist_name: str, download_dir: Path
+    ) -> Tuple[Optional[PlaylistTarget], str]:
+        """Create a missing regular playlist once, then confirm it in the same library."""
+        try:
+            with History(download_dir) as history, history.music_lock():
+                return cls._ensure_playlist(playlist_name)
+        except Exception as exc:
+            logger.exception("Could not prepare Music playlist", extra={"diagnostic_only": True})
+            return None, (
+                f"Could not prepare playlist '{playlist_name}' in Music.app. "
+                f"{_music_error_detail(str(exc))} {DIAGNOSTIC_HINT}"
+            )
+
+    @classmethod
+    def _ensure_playlist(cls, playlist_name: str) -> Tuple[Optional[PlaylistTarget], str]:
+        name, error = cls._resolve_playlist_name(playlist_name, allow_missing=True)
+        if name is not None:
+            return cls._resolve_playlist_target(name)
+        if error:
+            return None, error
+        name = playlist_name.strip()
+        library_id = cls._music_state(Path("."), "", "", action="resolve")["library"]
+        created_id = ""
+        creation_error = ""
+        try:
+            created_id = cls._music_state(
+                Path("."), name, "", library_id=library_id, action="ensure"
+            )["playlist"]
+        except (OSError, RuntimeError) as exc:
+            logger.exception("Could not create Music playlist", extra={"diagnostic_only": True})
+            creation_error = _music_error_detail(str(exc))
+        # A lost reply can follow creation. Confirm by lookup, without replaying it.
+        resolved, error = cls._resolve_playlist_name(name)
+        if resolved is not None:
+            target, error = cls._resolve_playlist_target(resolved, library_id)
+            if target is not None and created_id and target.playlist_id != created_id:
+                return (
+                    None,
+                    f"Playlist '{name}' changed during creation. Check Music.app and rerun.",
+                )
+            return target, error
+        details = " ".join(filter(None, (creation_error, error)))
+        return None, (
+            f"Could not confirm creation of playlist '{name}' in Music.app. {details} "
+            "Check Music.app and rerun to recheck the playlist."
+        )
 
     @classmethod
     def add_to_resolved_playlist_result(
@@ -232,7 +305,13 @@ class AppleMusicManager:
     ) -> dict:
         success, result, error = cls._run_osascript(
             MUSIC_SCRIPT,
-            "Checking Music import" if action in ("lookup", "resolve") else "Importing into Music",
+            {
+                "lookup": "Checking Music import",
+                "resolve": "Checking Music destination",
+                "ensure": "Creating Music playlist",
+                "import": "Importing into Music",
+                "playlist": "Adding track to Music playlist",
+            }[action],
             [str(path), playlist, marker, track_id, library_id, action, playlist_id],
             read_only=action in ("lookup", "resolve"),
         )
@@ -248,7 +327,7 @@ class AppleMusicManager:
             or (fields[3] == "1" and (not fields[1] or not fields[2]))
             or (library_id and library_id != fields[0])
             or (playlist_id and playlist_id != fields[2])
-            or (action == "resolve" and (fields[1] or fields[3] != "0"))
+            or (action in ("resolve", "ensure") and (fields[1] or fields[3] != "0"))
         ):
             raise RuntimeError("Music did not return a valid library/track confirmation.")
         return dict(library=fields[0], track=fields[1], playlist=fields[2], member=fields[3] == "1")
@@ -265,6 +344,8 @@ class AppleMusicManager:
             return MusicResult(False, False, "Use the verified MP3 file, not a symbolic link.")
         path = file_path.resolve()
         imported = False
+        stage = "destination" if playlist else "import"
+        pending_mutation = False
         try:
             with History(path.parent) as history, history.music_lock():
                 source = history.file_source(path)
@@ -278,6 +359,7 @@ class AppleMusicManager:
                     action="resolve",
                     playlist_id=target.playlist_id if target else "",
                 )
+                stage = "import"
                 key = "music:" + state["library"] + ":" + source
                 known = history.get(key) or ""
                 state = cls._music_state(
@@ -301,10 +383,9 @@ class AppleMusicManager:
                         history.delete(pending)
                         continue
                     if history.get(pending):
+                        pending_mutation = True
                         raise RuntimeError(
-                            "A previous Music mutation is still unconfirmed and was not repeated. "
-                            "Check the Music library and target playlist, then rerun to reconcile. "
-                            "If still unresolved, follow docs/music-import-validation.md before clearing the pending record."
+                            "A previous Music mutation is still unconfirmed and was not repeated."
                         )
                     if stage == "import":
                         cls._mark_file(path, marker)
@@ -312,6 +393,7 @@ class AppleMusicManager:
                     # Commit intent BEFORE sending the event. A crash, timeout or
                     # lost response must leave a durable barrier against replay.
                     history.put(pending, {"path": str(path), "stage": stage, "playlist": playlist})
+                    pending_mutation = True
                     mutation_error = ""
                     try:
                         changed = cls._music_state(
@@ -327,8 +409,11 @@ class AppleMusicManager:
                             history.put(key, changed["track"])
                     except RuntimeError as exc:
                         mutation_error = str(exc)
-                        if "SC2AM_NOT_STARTED:" in mutation_error:
+                        if _NOT_STARTED_REPLY.search(mutation_error) or mutation_error.endswith(
+                            _AUTOMATION_DENIED
+                        ):
                             history.delete(pending)
+                            pending_mutation = False
                             raise
                     # Read-only reconciliation also handles a timed-out event that
                     # Music completed. No mutating subprocess is blindly retried.
@@ -344,12 +429,12 @@ class AppleMusicManager:
                     if not confirmed:
                         raise RuntimeError(
                             (mutation_error + " " if mutation_error else "")
-                            + "Music has not confirmed the requested change. The MP3 is retained; "
-                            "rerun to reconcile without redownloading. Check the Music library and target playlist."
+                            + "Music has not confirmed the requested change."
                         )
                     imported = bool(state["track"])
                     history.put(key, state["track"])
                     history.delete(pending)
+                    pending_mutation = False
                 return MusicResult(
                     True,
                     imported,
@@ -360,14 +445,25 @@ class AppleMusicManager:
                     ),
                 )
         except Exception as exc:
-            logger.exception("Could not confirm Music import")
+            problem = {
+                "destination": f"Could not prepare playlist '{playlist}' in Music.app.",
+                "playlist": f"Could not confirm playlist addition to '{playlist}' in Music.app.",
+                "import": "Could not confirm the Music import in Music.app.",
+            }[stage]
+            logger.exception(problem, extra={"diagnostic_only": True})
+            retry = (
+                "Check Music.app and rerun the same command to reconcile. SC2AM will recheck "
+                "the result before attempting further changes. If still unresolved, see "
+                "docs/music-import-validation.md."
+                if pending_mutation
+                else "Rerun the same command to recheck Music and reuse the MP3."
+            )
             return MusicResult(
                 False,
                 imported,
                 (
-                    f"Could not confirm the Music import: {exc}. "
-                    "Open Music.app and check Automation permissions in System Settings > Privacy & Security. "
-                    f"{DIAGNOSTIC_HINT}"
+                    f"{problem} {_music_error_detail(str(exc))} "
+                    f"MP3 retained at {path}. {retry} {DIAGNOSTIC_HINT}"
                 ),
             )
 
@@ -398,11 +494,11 @@ class AppleMusicManager:
             )
 
             if not success or result is None:
-                logger.error(f"Failed to get playlists: {error}")
+                logger.error("Failed to get playlists: %s", error, extra={"diagnostic_only": True})
                 return (
                     False,
                     [],
-                    f"Could not retrieve playlists from Apple Music: {error}. Ensure Music.app is installed and that Automation permissions are granted.",
+                    f"Could not retrieve playlists from Music.app. {_music_error_detail(error)}".strip(),
                 )
 
             # JSON preserves punctuation, Unicode, whitespace and duplicate names.
@@ -418,7 +514,7 @@ class AppleMusicManager:
             return True, playlists, "Playlists retrieved"
 
         except Exception:
-            logger.exception("Error fetching playlists")
+            logger.exception("Error fetching playlists", extra={"diagnostic_only": True})
             return (
                 False,
                 [],
@@ -427,7 +523,9 @@ class AppleMusicManager:
             )
 
     @staticmethod
-    def _resolve_playlist_name(playlist_name: str) -> Tuple[Optional[str], str]:
+    def _resolve_playlist_name(
+        playlist_name: str, *, allow_missing: bool = False
+    ) -> Tuple[Optional[str], str]:
         normalized_name = playlist_name.strip()
         if not normalized_name:
             return None, "Please provide a playlist name."
@@ -442,6 +540,8 @@ class AppleMusicManager:
             if playlist.strip().lower() == normalized_name.lower()
         ]
         if not matches:
+            if allow_missing:
+                return None, ""
             return (
                 None,
                 f'Playlist "{normalized_name}" was not found in Apple Music. Please check the name and try again.',

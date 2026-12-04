@@ -5,13 +5,18 @@ Handles loading and validation of configuration from YAML files and environment 
 
 import os
 import logging
+import stat
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional, Dict, Any
 import yaml
 from pydantic import BaseModel, Field, field_validator, ConfigDict, ValidationError
 
 logger = logging.getLogger(__name__)
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LEGACY_SETTINGS = frozenset(
+    ("music_library_path", "keep_downloads", "normalize_metadata", "skip_existing_tracks")
+)
 
 
 class ConfigurationError(ValueError):
@@ -140,38 +145,50 @@ class ConfigManager:
         Returns:
             AppConfig: Validated configuration object
         """
-        config_dict = {}
-
-        # Load from YAML file
         yaml_path = Path(config_path).expanduser() if config_path else ConfigManager.CONFIG_FILE
         try:
-            with yaml_path.open("r", encoding="utf-8") as f:
-                file_config = yaml.safe_load(f)
+            config_dict = ConfigManager._parse_yaml(yaml_path, yaml_path.read_bytes())
         except FileNotFoundError as exc:
             if config_path is not None:
                 raise ConfigurationError(f"Configuration file not found: {yaml_path}") from exc
-            file_config = None
-        except (OSError, UnicodeError) as exc:
+            config_dict = {}
+        except OSError as exc:
+            raise ConfigurationError(f"Could not read configuration file: {yaml_path}") from exc
+
+        config_dict.update(ConfigManager._get_env_config())
+        config_dict.update(overrides or {})
+        try:
+            return ConfigManager._validate(config_dict)
+        except ConfigurationError as exc:
+            if LEGACY_SETTINGS.intersection(config_dict):
+                raise ConfigurationError(
+                    f"{exc}. Run 'sc2am config migrate --dry-run' with the same --config option "
+                    "if supplied to review the obsolete settings."
+                ) from exc
+            raise
+
+    @staticmethod
+    def _parse_yaml(yaml_path: Path, contents: bytes) -> Dict[str, Any]:
+        try:
+            file_config = yaml.safe_load(contents.decode("utf-8"))
+        except UnicodeError as exc:
             raise ConfigurationError(f"Could not read configuration file: {yaml_path}") from exc
         except yaml.YAMLError as exc:
             mark = getattr(exc, "problem_mark", None)
             location = f" at line {mark.line + 1}" if mark is not None else ""
             raise ConfigurationError(f"Invalid YAML in {yaml_path}{location}.") from exc
-        if file_config is not None:
-            if not isinstance(file_config, dict) or any(
-                not isinstance(key, str) for key in file_config
-            ):
-                raise ConfigurationError(
-                    f"Configuration in {yaml_path} must be a mapping of setting names to values."
-                )
-            config_dict.update(file_config)
+        if file_config is None:
+            return {}
+        if not isinstance(file_config, dict) or any(
+            not isinstance(key, str) for key in file_config
+        ):
+            raise ConfigurationError(
+                f"Configuration in {yaml_path} must be a mapping of setting names to values."
+            )
+        return file_config
 
-        # Override with environment variables
-        env_config = ConfigManager._get_env_config()
-        config_dict.update(env_config)
-        config_dict.update(overrides or {})
-
-        # Create and return validated config
+    @staticmethod
+    def _validate(config_dict: Dict[str, Any]) -> AppConfig:
         try:
             return AppConfig(**config_dict)
         except ValidationError as exc:
@@ -180,6 +197,50 @@ class ConfigManager:
                 for error in exc.errors(include_input=False, include_url=False)
             )
             raise ConfigurationError(f"Invalid configuration: {details}") from exc
+
+    @staticmethod
+    def migrate(target: Path, *, dry_run: bool) -> tuple[list[str], Optional[Path]]:
+        """Remove only recognized obsolete keys and retain an exact backup."""
+        target = target.expanduser().resolve()
+        try:
+            original = target.read_bytes()
+        except FileNotFoundError as exc:
+            raise ConfigurationError(f"Configuration file not found: {target}") from exc
+        data = ConfigManager._parse_yaml(target, original)
+        removed = sorted(LEGACY_SETTINGS.intersection(data))
+        unknown = sorted(data.keys() - LEGACY_SETTINGS - AppConfig.model_fields.keys())
+        if unknown:
+            raise ConfigurationError(f"Unknown settings (check for typos): {', '.join(unknown)}.")
+        for key in removed:
+            del data[key]
+        ConfigManager._validate(data)
+        if dry_run or not removed:
+            return removed, None
+
+        # Prepare the complete replacement in the same directory for atomic rename.
+        mode = stat.S_IMODE(target.stat().st_mode)
+        replacement = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=target.parent, delete=False
+            ) as output:
+                replacement = Path(output.name)
+                yaml.safe_dump(data, output, sort_keys=False, allow_unicode=True)
+            replacement.chmod(mode)
+            with NamedTemporaryFile(
+                prefix=f"{target.name}.", suffix=".bak", dir=target.parent, delete=False
+            ) as backup:
+                backup.write(original)
+                backup_path = Path(backup.name)
+            if target.read_bytes() != original:
+                raise ConfigurationError(
+                    f"Configuration changed during migration: {target}. Retry."
+                )
+            replacement.replace(target)
+        finally:
+            if replacement is not None:
+                replacement.unlink(missing_ok=True)
+        return removed, backup_path
 
     @staticmethod
     def _get_env_config() -> Dict[str, Any]:

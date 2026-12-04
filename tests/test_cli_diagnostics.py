@@ -56,7 +56,7 @@ def test_process_failures_have_usable_diagnostics(
     assert "0 succeeded, 1 failed" in result.output
     if logging_mode == "debug-console":
         assert "DEBUG: Running" in result.stderr
-        assert "yt-dlp --ignore-config" in result.stderr
+        assert "-m yt_dlp --ignore-config" in result.stderr
     else:
         assert "DEBUG:" not in result.stderr
         assert "INFO:" not in result.stderr
@@ -87,15 +87,19 @@ def test_configured_debug_file_retains_exception_and_command(monkeypatch, tmp_pa
     contents = (tmp_path / "sc2am.log").read_text()
     assert "Traceback" in contents
     assert "OSError: process could not start" in contents
-    assert "yt-dlp --ignore-config" in contents
+    assert "-m yt_dlp --ignore-config" in contents
 
 
 def test_missing_dependency_includes_install_command_without_log_file(monkeypatch):
-    monkeypatch.setattr(downloader_module.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        downloader_module.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 1, "", "No module named yt_dlp")),
+    )
     result = CliRunner().invoke(main.cli, ["download", URL])
 
     assert result.exit_code == 1, result.output
-    assert "Unable to prepare downloads. yt-dlp is not installed" in result.output
+    assert "Unable to prepare downloads. Could not run yt-dlp" in result.output
     assert "pip install yt-dlp" in result.output
     assert "0 succeeded, 1 failed" in result.output
 
@@ -146,7 +150,9 @@ def test_unexpected_music_errors_offer_remedies_and_retain_causes(
     assert result.exit_code == 0, result.output
     assert "WARNING: Could not" in result.output
     assert "Music.app" in result.output
+    assert f"MP3 retained at {track}" in result.output
     assert "sc2am --log-level DEBUG download URL" in result.output
+    assert "Traceback" not in result.stderr
     assert "check the log file" not in result.output.lower()
     if file_logging:
         contents = log_file.read_text()

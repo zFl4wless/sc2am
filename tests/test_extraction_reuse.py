@@ -51,7 +51,7 @@ def test_one_extraction_supplies_audio_identity_and_tags(tmp_path, monkeypatch, 
 
     def run(command, **kwargs):
         commands.append(command)
-        options = yt_dlp.parse_options(command[1:]).ydl_opts
+        options = yt_dlp.parse_options(command[3:]).ydl_opts
         options.update(enable_file_urls=True, postprocessors=[], noupdate=True)
         output = io.StringIO()
         with contextlib.redirect_stdout(output), yt_dlp.YoutubeDL(options, auto_init=False) as ydl:

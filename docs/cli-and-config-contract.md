@@ -12,6 +12,7 @@ Global options go **before** the command; command options go after its name.
 sc2am [--config PATH] [--log-level LEVEL] download URL... [OPTIONS]
 sc2am [--config PATH] [--log-level LEVEL] batch FILE [OPTIONS]
 sc2am [--config PATH] config init [--force]
+sc2am [--config PATH] config migrate [--dry-run]
 sc2am [--config PATH] [--log-level LEVEL] config show
 sc2am [--config PATH] doctor
 ```
@@ -31,7 +32,7 @@ work when a real operation runs.
 UTF-8 text file containing one URL per line. Blank lines and lines beginning with
 `#` after trimming whitespace are ignored. Inline comments are not supported.
 
-Both processing commands accept exactly the same workflow options:
+Both processing commands accept these workflow options:
 
 | Option | Behavior when supplied | Behavior when omitted |
 | --- | --- | --- |
@@ -42,12 +43,23 @@ Both processing commands accept exactly the same workflow options:
 | `--dry-run` | Validates and previews actions without writing files, downloading, or accessing Music.app | Executes the workflow |
 
 `--no-open` controls the automatic open step only. A requested playlist action can
-still access Music.app. To disable both actions, use `--no-open --playlist ""`.
+still access Music.app. To disable both actions on a flat list of URLs, use
+`--no-open --playlist ""`.
 Dry runs also suppress configured log-file writes and do not require yt-dlp or
 FFmpeg/ffprobe or Music.app. Configuration and input validation still apply.
-Real downloads require `yt-dlp`, `ffmpeg`, and `ffprobe`; on macOS install the
-FFmpeg tools with `brew install ffmpeg`. Missing tools are reported before the
-download starts.
+Real downloads require the `yt_dlp` module in SC2AM's Python environment, plus
+`ffmpeg` and `ffprobe` on PATH. The download preflight and `doctor` check the
+same yt-dlp command with `--version`. On macOS, install the FFmpeg tools with
+`brew install ffmpeg`.
+
+In batch files, an optional `Playlist name:` heading applies to all subsequent
+URLs until another heading. Tracks before the first heading use the configured
+default. A batch with named tracks cannot be combined with `--playlist`.
+`batch --create-playlists` creates a missing regular playlist on the first
+successful download for that name. Existing writable playlists are reused,
+and ambiguous or non-writable targets produce Music warnings. Repeated names
+in the file reuse the same resolved target. Blank sections create no playlists.
+Dry runs preview the destinations and whether creation is enabled.
 
 Direct URL runs validate and process URLs in order. Without continuation, they
 stop at the first invalid URL or download failure; earlier downloads may already
@@ -93,8 +105,7 @@ not automatically load `.env` files.
 
 The former `music_library_path`, `keep_downloads`, `normalize_metadata`, and
 `skip_existing_tracks` settings were removed because they never changed the
-workflow. Remove these keys from existing YAML files before upgrading; keeping
-them now produces an unknown-setting configuration error.
+workflow. Use `config migrate` to remove them from an existing YAML file.
 
 ### Accepted values
 
@@ -113,7 +124,7 @@ them now produces an unknown-setting configuration error.
   Empty or whitespace-only strings also clear these optional settings, including
   environment overrides. Playlist names have surrounding whitespace removed.
 
-### Inspecting and initializing
+### Inspecting, initializing, and migrating
 
 `config show` displays every effective setting after global overrides. It does not
 create the configured log file. Its human-readable display is not a
@@ -134,6 +145,14 @@ copy the YAML file to a backup: all custom settings in that file are replaced.
 This command only writes the selected YAML file. It does not remove downloaded
 audio or the `<download_dir>/.sc2am/history.sqlite3` journal. Keep that journal
 with its download folder; SC2AM needs it to verify and safely resume prior work.
+
+`config migrate --dry-run` shows which recognized obsolete keys would be removed.
+`config migrate` writes an exact backup next to the selected YAML file and
+replaces the YAML with its supported setting values. The new YAML may have
+different formatting. Original comments remain in the backup.
+Unknown keys and invalid values are reported before any write. Migration
+validates the file independently of environment and CLI overrides. Repeating
+migration on a current file leaves it as is.
 
 ## Exit status and output
 
@@ -167,7 +186,9 @@ failure count. Music failures do not erase successful downloads or confirmed
 imports. A playlist-only run (`--no-open --playlist NAME`) can import a track;
 a confirmed import is counted even when subsequent playlist addition fails.
 Failed/unconfirmed Music stages are listed separately, and affected tracks show
-partial success with the MP3 retained. Disabled stages are “not requested”;
+partial success with the retained MP3 path. Permission errors direct users to
+macOS Automation settings. An uncertain mutation tells users to rerun to
+reconcile with Music.app before attempting further changes. Disabled stages are “not requested”;
 enabled stages with no attempt (for example after download failure) are “not attempted”.
 Items and stages not attempted after stopping or download failure are not counted.
 

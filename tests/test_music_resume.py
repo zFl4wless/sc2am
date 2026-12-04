@@ -433,7 +433,7 @@ def test_cli_retry_uses_cached_audio_and_only_retries_playlist(
     downloads = []
 
     def run(command, **kwargs):
-        if command[0] == "yt-dlp":
+        if command[1:3] == ["-m", "yt_dlp"]:
             downloads.append(command)
             track.write_bytes(b"audio payload")
             return Mock(returncode=0, stdout=json.dumps(str(track)), stderr="")
@@ -542,7 +542,14 @@ def test_pinned_target_rejects_stale_destination_before_mutation(track, music_do
         music_double.target_error = "Target unavailable; choose a regular user playlist and rerun"
     result = Manager.add_to_resolved_playlist_result(track, target)
     assert not result.success and not result.imported
-    assert "SC2AM_NOT_STARTED:" in result.message
+    expected = {
+        "library": "Library changed",
+        "replacement": "Target playlist is stale",
+        "deleted": "Target unavailable",
+        "nonwritable": "Target unavailable",
+    }
+    assert "Could not prepare playlist" in result.message
+    assert expected[change] in result.message
     assert not music_double.mutations
     assert not pending_records(track)
     assert music_double.listings == 1
@@ -605,6 +612,81 @@ def test_script_uses_pinned_id_and_resolves_without_touching_tracks():
         "if (count of matchingTracks) is 0 then\n"
         "            set matchingTracks to every file track of libraryPlaylist whose comment contains sourceMarker"
     ) in MUSIC_SCRIPT
+
+
+def test_script_passes_resolved_file_alias_to_music_add():
+    from sc2am.music_script import MUSIC_SCRIPT
+
+    assert MUSIC_SCRIPT.index(
+        "set sourceFile to (POSIX file trackPath) as alias"
+    ) < MUSIC_SCRIPT.index("set importedTracks to add sourceFile to libraryPlaylist")
+
+
+@pytest.mark.parametrize("reply_lost", [False, True])
+def test_ensure_playlist_creates_once_and_confirms_same_library(monkeypatch, tmp_path, reply_lost):
+    name = 'Gottlose Mashups/Remixes "été"'
+    names = []
+    actions = []
+
+    def run(command, **_):
+        if len(command) == 3:
+            return subprocess.CompletedProcess(command, 0, json.dumps(names), "")
+        _, requested, _, _, library_id, action, _ = command[3:]
+        actions.append(action)
+        if action == "ensure":
+            assert requested == name and library_id == LIBRARY
+            assert "make new user playlist with properties {name:targetPlaylist}" in command[2]
+            names.append(requested)
+            if reply_lost:
+                raise subprocess.TimeoutExpired(command, 30)
+        if action == "resolve" and requested:
+            assert requested == name
+        confirmation = f"{LIBRARY}||{PLAYLIST if requested else ''}|0"
+        return subprocess.CompletedProcess(command, 0, confirmation, "")
+
+    monkeypatch.setattr(music.subprocess, "run", run)
+    target, error = Manager.ensure_playlist(name, tmp_path)
+    assert not error
+    assert target == music.PlaylistTarget(name, LIBRARY, PLAYLIST)
+    assert Manager.ensure_playlist(name.swapcase(), tmp_path) == (target, "")
+    assert actions == ["resolve", "ensure", "resolve", "resolve"]
+
+
+def test_ensure_playlist_never_creates_for_ambiguous_names(monkeypatch, tmp_path):
+    listing = Mock(return_value=(True, ["Fetzt", "fetzt"], ""))
+    run = Mock()
+    monkeypatch.setattr(Manager, "get_playlists", listing)
+    monkeypatch.setattr(Manager, "_music_state", run)
+
+    target, error = Manager.ensure_playlist("Fetzt", tmp_path)
+
+    assert target is None
+    assert "Multiple playlists" in error
+    run.assert_not_called()
+
+
+def test_ensure_playlist_respects_download_directory_music_lock(monkeypatch, tmp_path):
+    listing = Mock()
+    monkeypatch.setattr(Manager, "get_playlists", listing)
+
+    with History(tmp_path) as history, history.music_lock():
+        target, error = Manager.ensure_playlist("Fetzt", tmp_path)
+
+    assert target is None
+    assert "Another Music import is running" in error
+    listing.assert_not_called()
+
+
+def test_failed_mutation_reports_stage_file_and_reconciliation(track, music_double):
+    music_double.failure["playlist"] = "timeout_before"
+    result = Manager.add_to_playlist_result(track, "Roadtrip")
+
+    assert not result.success and result.imported
+    assert "Could not confirm playlist addition to 'Roadtrip'" in result.message
+    assert str(track.resolve()) in result.message
+    assert "rerun the same command to reconcile" in result.message
+    assert "Privacy & Security" not in result.message
+    assert pending_records(track)
 
 
 @pytest.mark.parametrize(

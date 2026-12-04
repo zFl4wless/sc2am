@@ -1,6 +1,6 @@
 """Public command contract exercised through Click, with external work mocked."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import yaml
@@ -51,6 +51,7 @@ def command_args(kind, tmp_path, urls=URLS):
         ["config", "--help"],
         ["config", "init", "--help"],
         ["config", "show", "--help"],
+        ["config", "migrate", "--help"],
     ],
 )
 def test_help_needs_no_configuration_or_backends(runner, monkeypatch, backends, args):
@@ -235,6 +236,63 @@ def test_init_can_create_custom_path(runner, tmp_path):
     assert not ConfigManager.CONFIG_FILE.exists()
 
 
+@pytest.mark.parametrize("custom", [False, True])
+def test_config_migration_previews_and_backs_up_original(runner, tmp_path, monkeypatch, custom):
+    target = tmp_path / "custom.yaml" if custom else ConfigManager.CONFIG_FILE
+    target.parent.mkdir(exist_ok=True)
+    original = (
+        b"# download preferences\n"
+        b"download_dir: ~/Music/Imports\n"
+        b"keep_downloads: false\n"
+        b"music_library_path: ~/Music/Music\n"
+        b"normalize_metadata: yes\n"
+        b"skip_existing_tracks: true\n"
+        b"default_playlist: 'Mixes / Remixes'\n"
+    )
+    target.write_bytes(original)
+    prefix = ["--config", str(target)] if custom else []
+    assert "config migrate --dry-run" in runner.invoke(main.cli, [*prefix, "config", "show"]).output
+    monkeypatch.setenv("SC2AM_OPEN_MUSIC", "invalid environment override")
+    args = [*prefix, "config", "migrate"]
+    preview = runner.invoke(main.cli, [*args, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert "Would remove obsolete settings: keep_downloads" in preview.output
+    assert target.read_bytes() == original
+    assert not list(target.parent.glob("*.bak"))
+
+    result = runner.invoke(main.cli, args)
+    assert result.exit_code == 0, result.output
+    assert yaml.safe_load(target.read_bytes()) == {
+        "download_dir": "~/Music/Imports",
+        "default_playlist": "Mixes / Remixes",
+    }
+    (backup,) = target.parent.glob(f"{target.name}.*.bak")
+    assert backup.read_bytes() == original
+    assert str(backup) in result.output
+    again = runner.invoke(main.cli, args)
+    assert again.exit_code == 0
+    assert "No obsolete settings" in again.output
+    assert list(target.parent.glob("*.bak")) == [backup]
+
+
+@pytest.mark.parametrize(
+    "contents, error",
+    [
+        ("keep_downloads: true\ndownlod_dir: ~/Music\n", "Unknown settings"),
+        ("keep_downloads: true\nopen_music_app: typo\n", "open_music_app"),
+        ("keep_downloads: [", "Invalid YAML"),
+    ],
+)
+def test_config_migration_refuses_other_config_errors(runner, tmp_path, contents, error):
+    target = tmp_path / "custom.yaml"
+    target.write_text(contents)
+    result = runner.invoke(main.cli, ["--config", str(target), "config", "migrate"])
+    assert result.exit_code == 2, result.output
+    assert error in result.output
+    assert target.read_text() == contents
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_config_errors_are_actionable(runner, monkeypatch):
     monkeypatch.setenv("SC2AM_OPEN_MUSIC", "typo")
     result = runner.invoke(main.cli, ["config", "show"])
@@ -289,13 +347,75 @@ def test_unreadable_batch_never_processes_partial_results(runner, tmp_path, monk
     path.write_text(URLS[0])
     monkeypatch.setattr(
         main.URLValidator,
-        "validate_batch_file",
-        lambda _: (False, [URLS[0]], [(0, "Could not read file")]),
+        "parse_batch_file",
+        lambda _: ([main.BatchTrack(URLS[0])], [(0, "Could not read file")]),
     )
     result = runner.invoke(main.cli, ["batch", str(path), "--continue-on-error"])
     assert result.exit_code == 2, result.output
     assert "UTF-8 encoding" in result.output
     backends[0].assert_not_called()
+
+
+def test_batch_preview_assigns_section_headings_without_accessing_music(
+    runner, backends, tmp_path, monkeypatch
+):
+    path = tmp_path / "mixes.txt"
+    path.write_text(
+        f"\ufeff{URLS[0]}\n# comment\nMixes/Remixes:\n\n{URLS[1]}\nFetzt:\n{URLS[0]}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SC2AM_PLAYLIST", "Default")
+    result = runner.invoke(main.cli, ["batch", str(path), "--create-playlists", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    lines = [line for line in result.output.splitlines() if "Would add to playlist" in line]
+    assert lines == [
+        f"Track {index}/3: DRY-RUN: Would add to playlist '{name}' (create if missing)"
+        for index, name in enumerate(("Default", "Mixes/Remixes", "Fetzt"), 1)
+    ]
+    backends[0].assert_not_called()
+    backends[2].assert_not_called()
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_batch_processes_sections_in_file_order_and_pins_each_playlist(
+    runner, backends, tmp_path, create
+):
+    path = tmp_path / "mixes.txt"
+    path.write_text(f"First:\n{URLS[0]}\nSecond:\n{URLS[1]}\nfirst:\n{URLS[1]}\n")
+    music = backends[3]
+    music.ensure_playlist.side_effect = lambda name, _: (
+        PlaylistTarget(name, "A" * 16, "C" * 16),
+        "",
+    )
+    args = ["batch", str(path), "--no-open", "--strict-import"]
+    result = runner.invoke(main.cli, [*args, "--create-playlists"] if create else args)
+    assert result.exit_code == 0, result.output
+    assert backends[1].download.call_args_list == [call(URLS[0]), call(URLS[1]), call(URLS[1])]
+    if create:
+        assert music.ensure_playlist.call_args_list == [
+            call("First", tmp_path),
+            call("Second", tmp_path),
+        ]
+        music.resolve_playlist.assert_not_called()
+    else:
+        assert music.resolve_playlist.call_args_list == [call("First"), call("Second")]
+        music.ensure_playlist.assert_not_called()
+    assert [args[1].name for args, _ in music.add_to_resolved_playlist_result.call_args_list] == [
+        "First",
+        "Second",
+        "First",
+    ]
+    assert "Playlists: 3 confirmed" in result.output
+
+
+def test_batch_rejects_conflicting_destination_before_work(runner, backends, tmp_path):
+    path = tmp_path / "mixes.txt"
+    path.write_text(f"Fetzt:\n{URLS[0]}\n")
+    result = runner.invoke(main.cli, ["batch", str(path), "--playlist", "Override"])
+    assert result.exit_code == 2, result.output
+    assert "cannot be combined with --playlist" in result.output
+    backends[0].assert_not_called()
+    backends[2].assert_not_called()
 
 
 def test_missing_download_dependency_counts_failure(runner, monkeypatch, backends):

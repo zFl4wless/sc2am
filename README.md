@@ -117,12 +117,12 @@ its version is part of the asset filename and URL. The GitHub releases page is
 linked from the project's [release notes](https://github.com/zFl4wless/sc2am/releases).
 
 The application upgrade does not remove `~/.sc2am/config.yaml`, downloaded
-tracks, or `<download_dir>/.sc2am/history.sqlite3`. If an old config contains
-settings no longer recognized by this version, keep a backup, remove or correct
-only those settings, and retry `sc2am doctor`. To regenerate defaults, first copy
-the config file and then run `sc2am config init --force`; this replaces only the
-selected YAML file. Never remove the download folder's `.sc2am` directory: it
-contains the journal SC2AM uses to safely resume downloads and imports.
+tracks, or `<download_dir>/.sc2am/history.sqlite3`. Run
+`sc2am config migrate --dry-run` to preview recognized obsolete settings.
+`sc2am config migrate` backs up the original YAML alongside the selected file
+and keeps its supported setting values. Fix any reported typos or invalid values,
+then run `sc2am doctor` again. Keep the download folder's `.sc2am` directory
+alongside the MP3s for safe retries.
 
 ### Contributor setup
 
@@ -222,6 +222,27 @@ sc2am batch urls.txt --playlist "My Playlist"
 sc2am batch urls.txt --continue-on-error
 ```
 
+To send tracks to several playlists in one run, put a playlist name followed by
+`:` above each group:
+
+```text
+Mashups/Remixes:
+https://soundcloud.com/artist/track1
+https://soundcloud.com/artist/track2
+
+Favorites:
+https://soundcloud.com/artist/track3
+```
+
+```bash
+sc2am batch urls.txt --create-playlists --dry-run
+sc2am batch urls.txt --create-playlists --strict-import
+```
+
+Tracks are processed in file order. Without `--create-playlists`, each named
+playlist must already exist. URLs above the first heading use the configured
+default playlist, if set. Use `--playlist NAME` with a flat list of URLs.
+
 ### Configuration
 
 See the [CLI and configuration contract](docs/cli-and-config-contract.md) for the
@@ -229,8 +250,8 @@ complete interface. Precedence is explicit CLI options > environment > selected
 YAML file > defaults. A custom YAML file replaces the default file. Invalid YAML,
 unknown keys, and invalid values are reported instead of silently ignored.
 
-SC2AM ignores external yt-dlp configuration files for both track information and
-audio downloads (`--ignore-config`). Personal yt-dlp settings such as
+SC2AM runs yt-dlp in the same Python environment as SC2AM. Both track information
+and audio downloads use `--ignore-config`. Personal yt-dlp settings such as
 `--skip-download`, download archives, and match filters do not affect SC2AM.
 The SC2AM configuration precedence above remains unchanged.
 
@@ -430,9 +451,13 @@ import. Review logs for private URLs and local paths before sharing them.
 not reproduce download or Music failures. `config show` also does not write a
 log file.
 
-### yt-dlp not found
+### yt-dlp could not start
+
+Activate the Python environment that runs SC2AM, then run:
+
 ```bash
-pip install yt-dlp --upgrade
+python -m pip install --upgrade yt-dlp
+sc2am doctor
 ```
 
 ### Apple Music not opening

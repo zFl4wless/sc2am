@@ -63,9 +63,12 @@ Use the CLI entry point directly during development.
 python main.py --help
 python main.py doctor
 python main.py config show
+python main.py config migrate --dry-run
+python main.py config migrate
 python main.py download "https://soundcloud.com/artist/track"
 python main.py download "https://soundcloud.com/artist/track1" "https://soundcloud.com/artist/track2"
 python main.py download "https://soundcloud.com/artist/track1" "https://soundcloud.com/artist/track2" --continue-on-error
+python main.py batch playlists.txt --create-playlists --strict-import
 ```
 
 The installed `sc2am` command is equivalent to `python main.py` and is used in
@@ -75,10 +78,15 @@ the examples in the README. Both `download` and `batch` also support
 
 Use `--dry-run` to validate URLs and preview the workflow without downloading,
 writing files, creating log files, or accessing Music.app. To disable all Music
-actions during a normal run, combine `--no-open --playlist ""`.
+actions during a normal run on a flat list of URLs, combine
+`--no-open --playlist ""`.
 Both commands accept `https://on.soundcloud.com/<token>` share links and resolve
 them to a single track before processing. This also makes bounded HTTP requests
 in `--dry-run`; use a direct SoundCloud track URL for offline URL validation.
+
+`batch` accepts `Playlist name:` headings. Each heading applies to the URLs
+that follow until the next heading. Use `--create-playlists` to create missing
+regular Music playlists. The preview shows each track's destination.
 
 ## Repeat or Resume an Import
 
@@ -92,7 +100,7 @@ warning. Keep `.sc2am/history.sqlite3` alongside the downloads, and follow the
 manual reconciliation is needed. The summary includes reused downloads and
 confirmed local Music results.
 
-The target playlist is resolved once per run after a successful download, and
+Each named playlist is resolved after its first successful download, and
 subsequent playlist stages use its library and playlist IDs. Deleted/replaced or
 non-writable targets and library changes produce warnings; MP3s are retained.
 An unavailable target is not repeatedly resolved for later tracks in that run.
@@ -122,7 +130,8 @@ SC2AM uses stable exit codes for scripts and automation:
 | `1` | Runtime/setup or download failure, including a continued partial failure |
 | `2` | Invalid CLI/configuration input or URL-validation abort |
 
-`sc2am doctor` reports the platform and Python version, installed yt-dlp,
+`sc2am doctor` reports the platform and Python version, the yt-dlp version
+from the same Python environment used for downloads,
 `ffmpeg`/`ffprobe` availability, download-directory accessibility, and basic
 Music.app prerequisites. It returns `0` when all checked prerequisites are
 available and `1` when a check fails (including invalid configuration). It
