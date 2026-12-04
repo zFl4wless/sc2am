@@ -40,6 +40,7 @@ Both processing commands accept these workflow options:
 | `--no-open` / `--open` | Disables / enables automatic opening in Music.app | Uses `open_music_app` |
 | `--continue-on-error` / `--stop-on-error` | Continues / stops after a track error | Uses `continue_on_error` |
 | `--strict-import` | Returns `1` for failed/unconfirmed requested Music import or playlist stages; respects stop/continue-on-error | Music warnings do not change exit status |
+| `--wait-for-cloud SECONDS` | Waits for the imported track's cloud status before playlist addition (1–3600 seconds per track) | Adds the locally confirmed track without waiting |
 | `--dry-run` | Validates and previews actions without writing files, downloading, or accessing Music.app | Executes the workflow |
 
 `--no-open` controls the automatic open step only. A requested playlist action can
@@ -60,6 +61,16 @@ successful download for that name. Existing writable playlists are reused,
 and ambiguous or non-writable targets produce Music warnings. Repeated names
 in the file reuse the same resolved target. Blank sections create no playlists.
 Dry runs preview the destinations and whether creation is enabled.
+
+`--wait-for-cloud` requires a playlist destination. It imports the MP3 in
+Music.app first, even with `--no-open`, and checks the confirmed track in that
+library. Uploaded, Matched, Purchased, and Subscription tracks qualify for
+playlist addition. If the track remains pending, the check times out, or Music
+reports another failure, the playlist addition is deferred. Later tracks for
+that destination are deferred in the same run so additions can resume in order.
+The downloaded MP3 and any confirmed local import are retained. Rerun the same
+command after Music synchronizes the tracks. This option checks the track before
+adding it; confirmation of a playlist's presence on another device is separate.
 
 Direct URL runs validate and process URLs in order. Without continuation, they
 stop at the first invalid URL or download failure; earlier downloads may already

@@ -19,7 +19,7 @@ from sc2am.config_manager import ConfigManager, ConfigurationError, LOG_LEVELS
 from sc2am.logger import DIAGNOSTIC_HINT, setup_logging
 from sc2am.validator import BatchTrack, URLValidator
 from sc2am.downloader import Downloader, yt_dlp_version
-from sc2am.apple_music import AppleMusicManager, MusicResult, PlaylistTarget
+from sc2am.apple_music import AppleMusicManager, CloudTrack, MusicResult, PlaylistTarget
 
 
 class ExitCode(IntEnum):
@@ -209,17 +209,23 @@ def _add_to_playlist(
     name: str,
     targets: dict[str, Tuple[Optional[PlaylistTarget], str]],
     create_playlists: bool,
+    cloud_track: Optional[CloudTrack],
 ) -> MusicResult:
     key = name.lower()
     if key not in targets:
+        library = {"library_id": cloud_track.library_id} if cloud_track else {}
         targets[key] = (
-            music_manager.ensure_playlist(name, file_path.parent)
+            music_manager.ensure_playlist(name, file_path.parent, **library)
             if create_playlists
-            else music_manager.resolve_playlist(name)
+            else music_manager.resolve_playlist(name, **library)
         )
     target, error = targets[key]
     if target is None:
         return MusicResult(False, False, f"{error} MP3 retained at {file_path}.")
+    if cloud_track:
+        return music_manager.add_to_resolved_playlist_result(
+            file_path, target, cloud_track=cloud_track
+        )
     return music_manager.add_to_resolved_playlist_result(file_path, target)
 
 
@@ -235,6 +241,7 @@ def _run_tracks(
     numbered: bool = False,
     strict_import: bool = False,
     create_playlists: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ) -> None:
     """Apply one workflow to single URLs, multiple URLs, and batch files."""
     effective_continue = (
@@ -243,6 +250,11 @@ def _run_tracks(
     open_music = cfg.open_music_app if no_open is None else not no_open
     default_playlist = _resolve_playlist_name(cfg, playlist)
     any_playlist = any(track.playlist or default_playlist for track in tracks)
+    if wait_for_cloud and not any_playlist:
+        raise _ClickExceptionWithExitCode(
+            "--wait-for-cloud needs a target playlist. Set --playlist or add batch headings.",
+            int(ExitCode.USAGE),
+        )
     failed_items = list(input_errors or [])
     succeeded = 0
     music_counts = dict(
@@ -257,11 +269,13 @@ def _run_tracks(
     downloader = None
     music_manager = None
     playlist_targets: dict[str, Tuple[Optional[PlaylistTarget], str]] = {}
+    deferred_playlists = set()
     exit_code = ExitCode.ERROR if failed_items else ExitCode.SUCCESS
 
     try:
         for index, (url, heading) in enumerate(tracks, 1):
             playlist_name = heading or default_playlist
+            import_first = open_music or bool(playlist_name and wait_for_cloud)
             label = (
                 _track_label(index, len(tracks)) if numbered or len(tracks) > 1 else _track_label()
             )
@@ -286,12 +300,19 @@ def _run_tracks(
             _track_status(logger, label, f"OK: Valid {message} URL", fg="green")
             if dry_run:
                 _track_status(logger, label, "DRY-RUN: Would download track", fg="yellow")
-                if open_music:
+                if import_first:
                     _track_status(
                         logger, label, "DRY-RUN: Would import into Apple Music", fg="yellow"
                     )
                 if playlist_name:
                     creation = " (create if missing)" if create_playlists else ""
+                    if wait_for_cloud:
+                        _track_status(
+                            logger,
+                            label,
+                            f"DRY-RUN: Would wait up to {wait_for_cloud}s for Music cloud status before playlist addition.",
+                            fg="yellow",
+                        )
                     _track_status(
                         logger,
                         label,
@@ -331,7 +352,7 @@ def _run_tracks(
                 music_counts["import_requested"] += 1
                 if music_manager is None:
                     music_manager = AppleMusicManager()
-                if open_music:
+                if import_first:
                     _track_status(logger, label, "Importing into Apple Music...")
                     success, message = music_manager.open_file_with_music(file_path)
                     imported = success
@@ -345,17 +366,49 @@ def _run_tracks(
                     )
                 if playlist_name:
                     music_counts["playlist_requested"] += 1
-                    _track_status(logger, label, f"Adding to playlist '{playlist_name}'...")
-                    result = _add_to_playlist(
-                        music_manager, file_path, playlist_name, playlist_targets, create_playlists
+                    cloud_track = None
+                    name_key = playlist_name.lower()
+                    deferred = name_key in deferred_playlists
+                    cloud_error = (
+                        "An earlier track for this playlist is still pending."
+                        if deferred
+                        else "The local import could not be confirmed."
                     )
+                    if wait_for_cloud and imported and not deferred:
+                        _track_status(
+                            logger,
+                            label,
+                            f"Waiting up to {wait_for_cloud}s for Music cloud status...",
+                        )
+                        cloud_track, cloud_error = music_manager.wait_for_cloud_track(
+                            file_path, wait_for_cloud
+                        )
+                    if wait_for_cloud and cloud_track is None:
+                        result = MusicResult(
+                            False,
+                            imported,
+                            f"Playlist '{playlist_name}' deferred. {cloud_error} MP3 retained at "
+                            f"{file_path}. Rerun the same command after checking Music.app.",
+                        )
+                    else:
+                        _track_status(logger, label, f"Adding to playlist '{playlist_name}'...")
+                        result = _add_to_playlist(
+                            music_manager,
+                            file_path,
+                            playlist_name,
+                            playlist_targets,
+                            create_playlists,
+                            cloud_track,
+                        )
                     success, message = result.success, result.message
                     imported = imported or result.imported
-                    if not open_music:
+                    if not import_first:
                         import_error = message
                     playlist_ok = success
                     music_counts["playlist_added"] += int(success)
                     if not success:
+                        if wait_for_cloud:
+                            deferred_playlists.add(name_key)
                         music_errors.append((url, "playlist", message))
                     _track_status(
                         logger,
@@ -416,6 +469,12 @@ def _track_options(command):
                 help="Return exit code 1 for failed/unconfirmed Music imports or playlist actions; honors stop/continue-on-error.",
             ),
             click.option(
+                "--wait-for-cloud",
+                type=click.IntRange(1, 3600),
+                metavar="SECONDS",
+                help="Wait for each track's cloud status before adding it to a playlist.",
+            ),
+            click.option(
                 "--dry-run",
                 is_flag=True,
                 help="Validate and preview without downloads, file writes, or Music actions.",
@@ -449,6 +508,7 @@ def download(
     continue_on_error: Optional[bool],
     dry_run: bool = False,
     strict_import: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ):
     """Download one or more SoundCloud track URLs and import them into Apple Music."""
     state = _track_context(ctx, dry_run, playlist, no_open, continue_on_error)
@@ -461,6 +521,7 @@ def download(
         continue_on_error,
         dry_run,
         strict_import=strict_import,
+        wait_for_cloud=wait_for_cloud,
     )
 
 
@@ -478,6 +539,7 @@ def batch(
     no_open: Optional[bool] = None,
     strict_import: bool = False,
     create_playlists: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ):
     """Process a UTF-8 file of URLs with optional 'Playlist name:' headings.
 
@@ -524,6 +586,7 @@ def batch(
         numbered=True,
         strict_import=strict_import,
         create_playlists=create_playlists,
+        wait_for_cloud=wait_for_cloud,
     )
 
 

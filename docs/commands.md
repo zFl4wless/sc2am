@@ -88,6 +88,13 @@ in `--dry-run`; use a direct SoundCloud track URL for offline URL validation.
 that follow until the next heading. Use `--create-playlists` to create missing
 regular Music playlists. The preview shows each track's destination.
 
+Both commands accept `--wait-for-cloud SECONDS` for use with Sync Library. It
+waits up to the specified time per track after local import. SC2AM adds the track
+after Music marks it cloud-ready. If SC2AM defers an addition, it also defers
+later additions to that playlist in the same run to preserve their order. With
+`--continue-on-error`, imports and work for other playlists can proceed. Rerun
+the same command to use the retained MP3 and library reference.
+
 ## Repeat or Resume an Import
 
 Rerun the same `download` or `batch` command with the same download directory.

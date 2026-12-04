@@ -8,7 +8,7 @@ from click.testing import CliRunner
 
 import main
 from sc2am.config_manager import ConfigManager
-from sc2am.apple_music import MusicResult, PlaylistTarget
+from sc2am.apple_music import CloudTrack, MusicResult, PlaylistTarget
 
 URLS = ("https://soundcloud.com/artist/one", "https://soundcloud.com/artist/two")
 
@@ -25,7 +25,10 @@ def backends(monkeypatch, tmp_path):
     factory = Mock(return_value=downloader)
     music = Mock()
     music.open_file_with_music.return_value = (True, "Opened")
-    music.resolve_playlist.side_effect = lambda name: (PlaylistTarget(name, "A" * 16, "C" * 16), "")
+    music.resolve_playlist.side_effect = lambda name, **_: (
+        PlaylistTarget(name, "A" * 16, "C" * 16),
+        "",
+    )
     music.add_to_resolved_playlist_result.return_value = MusicResult(True, True, "Added")
     music_factory = Mock(return_value=music)
     monkeypatch.setattr(main, "_create_downloader", factory)
@@ -416,6 +419,125 @@ def test_batch_rejects_conflicting_destination_before_work(runner, backends, tmp
     assert "cannot be combined with --playlist" in result.output
     backends[0].assert_not_called()
     backends[2].assert_not_called()
+
+
+def test_batch_waits_for_cloud_before_creating_playlist(runner, backends, tmp_path):
+    path = tmp_path / "mixes.txt"
+    path.write_text(f"Fetzt:\n{URLS[0]}\n")
+    track = tmp_path / "track.mp3"
+    target = PlaylistTarget("Fetzt", "A" * 16, "C" * 16)
+    cloud_track = CloudTrack("A" * 16, "B" * 16)
+    music = backends[3]
+    music.wait_for_cloud_track.return_value = (cloud_track, "")
+    music.ensure_playlist.return_value = (target, "")
+
+    result = runner.invoke(
+        main.cli,
+        [
+            "batch",
+            str(path),
+            "--create-playlists",
+            "--no-open",
+            "--wait-for-cloud",
+            "45",
+            "--strict-import",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert music.mock_calls == [
+        call.open_file_with_music(track),
+        call.wait_for_cloud_track(track, 45),
+        call.ensure_playlist("Fetzt", tmp_path, library_id=cloud_track.library_id),
+        call.add_to_resolved_playlist_result(track, target, cloud_track=cloud_track),
+    ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_unready_cloud_track_defers_playlist_without_losing_import(
+    runner, backends, tmp_path, strict
+):
+    track = tmp_path / "track.mp3"
+    music = backends[3]
+    music.wait_for_cloud_track.return_value = (None, "Music did not finish synchronizing.")
+    flags = ["--strict-import"] if strict else []
+    result = runner.invoke(
+        main.cli,
+        [
+            "download",
+            URLS[0],
+            "--playlist",
+            "Fetzt",
+            "--wait-for-cloud",
+            "45",
+            *flags,
+        ],
+    )
+
+    assert result.exit_code == int(strict), result.output
+    assert "Imports: 1 confirmed, 0 failed/unconfirmed" in result.output
+    assert "Playlists: 0 confirmed, 1 failed/unconfirmed" in result.output
+    assert "Playlist 'Fetzt' deferred" in result.output
+    assert f"MP3 retained at {track}" in result.output
+    assert "Rerun the same command" in result.output
+    music.resolve_playlist.assert_not_called()
+    music.add_to_resolved_playlist_result.assert_not_called()
+
+
+def test_wait_for_cloud_dry_run_only_previews(runner, backends):
+    result = runner.invoke(
+        main.cli,
+        [
+            "download",
+            URLS[0],
+            "--playlist",
+            "Fetzt",
+            "--wait-for-cloud",
+            "45",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Would wait up to 45s for Music cloud status before playlist addition" in result.output
+    backends[0].assert_not_called()
+    backends[2].assert_not_called()
+
+
+def test_wait_for_cloud_defers_later_tracks_in_same_playlist_only(runner, backends, tmp_path):
+    path = tmp_path / "mixes.txt"
+    path.write_text(f"First:\n{URLS[0]}\n{URLS[1]}\nSecond:\n{URLS[1]}\n")
+    track = tmp_path / "track.mp3"
+    music = backends[3]
+    ready = CloudTrack("A" * 16, "B" * 16)
+    music.wait_for_cloud_track.side_effect = [(None, "Waiting."), (ready, "")]
+
+    result = runner.invoke(
+        main.cli,
+        [
+            "batch",
+            str(path),
+            "--no-open",
+            "--wait-for-cloud",
+            "45",
+            "--strict-import",
+            "--continue-on-error",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "Imports: 3 confirmed" in result.output
+    assert "Playlists: 1 confirmed, 2 failed/unconfirmed" in result.output
+    assert "An earlier track for this playlist is still pending" in result.output
+    assert music.wait_for_cloud_track.call_args_list == [call(track, 45), call(track, 45)]
+    music.resolve_playlist.assert_called_once_with("Second", library_id=ready.library_id)
+
+
+def test_wait_for_cloud_requires_playlist(runner, backends):
+    result = runner.invoke(main.cli, ["download", URLS[0], "--wait-for-cloud", "45"])
+    assert result.exit_code == 2, result.output
+    assert "--wait-for-cloud needs a target playlist" in result.output
+    backends[0].assert_not_called()
 
 
 def test_missing_download_dependency_counts_failure(runner, monkeypatch, backends):

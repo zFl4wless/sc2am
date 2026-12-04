@@ -56,12 +56,27 @@ class PlaylistTarget:
     playlist_id: str
 
 
+@dataclass(frozen=True)
+class CloudTrack:
+    """The library and track checked for cloud readiness."""
+
+    library_id: str
+    track_id: str
+
+
+class MusicCommandTimeout(RuntimeError):
+    """A read-only Music command exceeded its deadline."""
+
+
 class AppleMusicManager:
     """Manages interaction with Apple Music on macOS."""
 
     _MAX_RETRIES = 3
     _RETRY_DELAY_SECONDS = 1.0
     _COMMAND_TIMEOUT_SECONDS = 30
+    _CLOUD_POLL_SECONDS = 2.0
+    _CLOUD_READY = frozenset(("uploaded", "matched", "purchased", "subscription"))
+    _CLOUD_PENDING = frozenset(("unknown", "not uploaded"))
     _RETRYABLE_PATTERNS = (
         "appleevent timed out",
         "application isn't responding",
@@ -106,19 +121,22 @@ class AppleMusicManager:
         operation: str,
         *,
         read_only: bool = False,
+        timeout: Optional[float] = None,
     ) -> Tuple[bool, Optional[subprocess.CompletedProcess], str]:
         """Bound each attempt; retry only operations that cannot import tracks."""
-        for attempt in range(1, cls._MAX_RETRIES + 1):
+        attempts = cls._MAX_RETRIES if timeout is None else 1
+        limit = cls._COMMAND_TIMEOUT_SECONDS if timeout is None else timeout
+        for attempt in range(1, attempts + 1):
             try:
-                completed = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=cls._COMMAND_TIMEOUT_SECONDS
-                )
-            except subprocess.TimeoutExpired:
+                completed = subprocess.run(cmd, capture_output=True, text=True, timeout=limit)
+            except subprocess.TimeoutExpired as exc:
                 result = None
                 error = (
-                    f"{operation} timed out after {cls._COMMAND_TIMEOUT_SECONDS} seconds. "
+                    f"{operation} timed out after {limit:g} seconds. "
                     "Open Music.app and check for permission prompts or an unresponsive app"
                 )
+                if timeout is not None and read_only:
+                    raise MusicCommandTimeout(error) from exc
             else:
                 if completed.returncode == 0:
                     return True, completed, ""
@@ -137,7 +155,7 @@ class AppleMusicManager:
                     "applied the change",
                 )
 
-            if attempt < cls._MAX_RETRIES and (result is None or cls._is_retryable_error(error)):
+            if attempt < attempts and (result is None or cls._is_retryable_error(error)):
                 logger.warning(
                     f"{operation} failed temporarily on attempt {attempt}/{cls._MAX_RETRIES}: {error}"
                 )
@@ -156,9 +174,14 @@ class AppleMusicManager:
         arguments: Optional[List[str]] = None,
         *,
         read_only: bool = False,
+        timeout: Optional[float] = None,
     ) -> Tuple[bool, Optional[subprocess.CompletedProcess], str]:
         command = ["osascript", "-e", applescript, *(arguments or [])]
         try:
+            if timeout is not None:
+                return cls._run_command_with_retry(
+                    command, operation, read_only=read_only, timeout=timeout
+                )
             return cls._run_command_with_retry(command, operation, read_only=read_only)
         except FileNotFoundError:
             return False, None, f"{_NOT_STARTED} osascript is unavailable. Use SC2AM on macOS."
@@ -186,12 +209,14 @@ class AppleMusicManager:
         return cls._import(file_path, resolved)
 
     @classmethod
-    def resolve_playlist(cls, playlist_name: str) -> Tuple[Optional[PlaylistTarget], str]:
+    def resolve_playlist(
+        cls, playlist_name: str, *, library_id: str = ""
+    ) -> Tuple[Optional[PlaylistTarget], str]:
         """Resolve a writable destination once, before this run's playlist imports."""
         resolved, error = cls._resolve_playlist_name(playlist_name)
         if resolved is None:
             return None, error
-        return cls._resolve_playlist_target(resolved)
+        return cls._resolve_playlist_target(resolved, library_id)
 
     @classmethod
     def _resolve_playlist_target(
@@ -209,12 +234,12 @@ class AppleMusicManager:
 
     @classmethod
     def ensure_playlist(
-        cls, playlist_name: str, download_dir: Path
+        cls, playlist_name: str, download_dir: Path, *, library_id: str = ""
     ) -> Tuple[Optional[PlaylistTarget], str]:
         """Create a missing regular playlist once, then confirm it in the same library."""
         try:
             with History(download_dir) as history, history.music_lock():
-                return cls._ensure_playlist(playlist_name)
+                return cls._ensure_playlist(playlist_name, library_id)
         except Exception as exc:
             logger.exception("Could not prepare Music playlist", extra={"diagnostic_only": True})
             return None, (
@@ -223,14 +248,18 @@ class AppleMusicManager:
             )
 
     @classmethod
-    def _ensure_playlist(cls, playlist_name: str) -> Tuple[Optional[PlaylistTarget], str]:
+    def _ensure_playlist(
+        cls, playlist_name: str, library_id: str
+    ) -> Tuple[Optional[PlaylistTarget], str]:
         name, error = cls._resolve_playlist_name(playlist_name, allow_missing=True)
         if name is not None:
-            return cls._resolve_playlist_target(name)
+            return cls._resolve_playlist_target(name, library_id)
         if error:
             return None, error
         name = playlist_name.strip()
-        library_id = cls._music_state(Path("."), "", "", action="resolve")["library"]
+        library_id = cls._music_state(Path("."), "", "", library_id=library_id, action="resolve")[
+            "library"
+        ]
         created_id = ""
         creation_error = ""
         try:
@@ -258,10 +287,74 @@ class AppleMusicManager:
 
     @classmethod
     def add_to_resolved_playlist_result(
-        cls, file_path: Path, target: PlaylistTarget
+        cls, file_path: Path, target: PlaylistTarget, *, cloud_track: Optional[CloudTrack] = None
     ) -> MusicResult:
         """Use the pinned destination; live validation must never select a replacement."""
-        return cls._import(file_path, target.name, target)
+        return cls._import(file_path, target.name, target, cloud_track=cloud_track)
+
+    @classmethod
+    def wait_for_cloud_track(
+        cls, file_path: Path, seconds: int
+    ) -> Tuple[Optional[CloudTrack], str]:
+        """Check the confirmed library track, without writing to Music or to the MP3."""
+        deadline = time.monotonic() + seconds
+        path = file_path.resolve()
+        try:
+            with History(path.parent) as history:
+                record = history.get("file:" + str(path))
+                if record is None:
+                    return None, "No confirmed Music track was recorded for this MP3."
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return (
+                        None,
+                        "The wait expired before the active Music library could be checked.",
+                    )
+                library_id = cls._music_state(
+                    path,
+                    "",
+                    "",
+                    action="resolve",
+                    timeout=min(remaining, cls._COMMAND_TIMEOUT_SECONDS),
+                )["library"]
+                track_id = history.get(f'music:{library_id}:{record["source"]}')
+            if not track_id:
+                return None, "The confirmed track is unavailable in the active Music library."
+
+            last_status = "unknown"
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    state = cls._music_state(
+                        path,
+                        "",
+                        "",
+                        track_id,
+                        library_id,
+                        action="cloud",
+                        timeout=min(remaining, cls._COMMAND_TIMEOUT_SECONDS),
+                    )
+                except MusicCommandTimeout:
+                    if time.monotonic() >= deadline:
+                        break
+                    raise
+                last_status = state["cloud_status"]
+                if last_status in cls._CLOUD_READY:
+                    return CloudTrack(library_id, track_id), ""
+                if last_status not in cls._CLOUD_PENDING:
+                    return None, f"Music reports cloud status '{last_status}'."
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(cls._CLOUD_POLL_SECONDS, remaining))
+            return (
+                None,
+                f"Music did not finish synchronizing within {seconds}s (status: {last_status}).",
+            )
+        except Exception as exc:
+            logger.exception("Could not check Music cloud status", extra={"diagnostic_only": True})
+            return (
+                None,
+                f"Could not check the track's cloud status. {_music_error_detail(str(exc))}",
+            )
 
     @staticmethod
     def _mark_file(file_path: Path, marker: str) -> None:
@@ -302,24 +395,29 @@ class AppleMusicManager:
         library_id: str = "",
         action: str = "lookup",
         playlist_id: str = "",
+        timeout: Optional[float] = None,
     ) -> dict:
+        timeout_option = {"timeout": timeout} if timeout is not None else {}
         success, result, error = cls._run_osascript(
             MUSIC_SCRIPT,
             {
                 "lookup": "Checking Music import",
                 "resolve": "Checking Music destination",
+                "cloud": "Checking Music cloud status",
                 "ensure": "Creating Music playlist",
                 "import": "Importing into Music",
                 "playlist": "Adding track to Music playlist",
+                "playlist-cloud": "Adding cloud-ready track to Music playlist",
             }[action],
             [str(path), playlist, marker, track_id, library_id, action, playlist_id],
-            read_only=action in ("lookup", "resolve"),
+            read_only=action in ("lookup", "resolve", "cloud"),
+            **timeout_option,
         )
         if not success or result is None:
             raise RuntimeError(error or "Music did not return a confirmed track reference.")
         fields = result.stdout.strip().split("|")
         if (
-            len(fields) != 4
+            len(fields) != (5 if action == "cloud" else 4)
             or not re.fullmatch(r"[0-9A-Fa-f]{16}", fields[0])
             or any(value and not re.fullmatch(r"[0-9A-Fa-f]{16}", value) for value in fields[1:3])
             or fields[3] not in ("0", "1")
@@ -328,13 +426,24 @@ class AppleMusicManager:
             or (library_id and library_id != fields[0])
             or (playlist_id and playlist_id != fields[2])
             or (action in ("resolve", "ensure") and (fields[1] or fields[3] != "0"))
+            or (action == "cloud" and (not track_id or fields[1] != track_id or not fields[4]))
         ):
             raise RuntimeError("Music did not return a valid library/track confirmation.")
-        return dict(library=fields[0], track=fields[1], playlist=fields[2], member=fields[3] == "1")
+        state = dict(
+            library=fields[0], track=fields[1], playlist=fields[2], member=fields[3] == "1"
+        )
+        if action == "cloud":
+            state["cloud_status"] = fields[4].lower()
+        return state
 
     @classmethod
     def _import(
-        cls, file_path: Path, playlist: str = "", target: Optional[PlaylistTarget] = None
+        cls,
+        file_path: Path,
+        playlist: str = "",
+        target: Optional[PlaylistTarget] = None,
+        *,
+        cloud_track: Optional[CloudTrack] = None,
     ) -> MusicResult:
         if not file_path.is_file():
             return MusicResult(False, False, "The downloaded file was not found.")
@@ -347,6 +456,10 @@ class AppleMusicManager:
         stage = "destination" if playlist else "import"
         pending_mutation = False
         try:
+            if cloud_track and (target is None or cloud_track.library_id != target.library_id):
+                raise RuntimeError(
+                    "The active Music library changed. Rerun to check cloud status again."
+                )
             with History(path.parent) as history, history.music_lock():
                 source = history.file_source(path)
                 marker = "sc2am:" + hashlib.sha256(source.encode()).hexdigest()
@@ -371,6 +484,9 @@ class AppleMusicManager:
                     playlist_id=state["playlist"],
                 )
                 imported = bool(state["track"])
+                if cloud_track and state["track"] != cloud_track.track_id:
+                    stage = "playlist"
+                    raise RuntimeError("The cloud-ready track changed. Rerun to check it again.")
                 for stage in (["import", "playlist"] if playlist else ["import"]):
                     pending = (
                         key
@@ -402,7 +518,7 @@ class AppleMusicManager:
                             marker,
                             state["track"],
                             state["library"],
-                            stage,
+                            "playlist-cloud" if cloud_track and stage == "playlist" else stage,
                             state["playlist"],
                         )
                         if changed["track"]:

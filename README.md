@@ -243,6 +243,18 @@ Tracks are processed in file order. Without `--create-playlists`, each named
 playlist must already exist. URLs above the first heading use the configured
 default playlist, if set. Use `--playlist NAME` with a flat list of URLs.
 
+If you use **Sync Library** to get your playlists on an iPhone, use
+`--wait-for-cloud SECONDS` to let Music synchronize each imported track before
+SC2AM adds it to a playlist:
+
+```bash
+sc2am batch urls.txt --create-playlists --wait-for-cloud 120 --strict-import
+```
+
+If Music does not report a ready status in time, SC2AM retains the MP3 and the
+local import. Rerun the same command after Music synchronizes the track. The
+check covers the track's cloud status; confirm the playlist on the iPhone.
+
 ### Configuration
 
 See the [CLI and configuration contract](docs/cli-and-config-contract.md) for the

@@ -3,6 +3,7 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -36,9 +37,12 @@ class MusicDouble:
         self.mutations = []
         self.calls = []
         self.failure = {}
+        self.cloud_status = "uploaded"
+        self.cloud_responses = []
+        self.cloud_timeouts = []
 
     def run(self, command, **kwargs):
-        assert kwargs == {"capture_output": True, "text": True, "timeout": 30}
+        assert kwargs["capture_output"] and kwargs["text"]
         assert command[:2] == ["osascript", "-e"]
         if len(command) == 3:
             self.listings += 1
@@ -63,6 +67,13 @@ class MusicDouble:
             return subprocess.CompletedProcess(
                 command, 0, f"{self.library}||{self.playlist if playlist else ''}|0", ""
             )
+        if action == "cloud":
+            assert known == self.track and library == self.library and playlist == marker == ""
+            self.cloud_timeouts.append(kwargs["timeout"])
+            status = self.cloud_responses.pop(0) if self.cloud_responses else self.cloud_status
+            return subprocess.CompletedProcess(
+                command, 0, f"{self.library}|{known}||0|{status}", ""
+            )
         # Persistent IDs take precedence; only a missing ID falls back to markers.
         if not (known and known == self.track) and len(self.marker_matches) > 1:
             return subprocess.CompletedProcess(
@@ -80,6 +91,10 @@ class MusicDouble:
                 ).fetchall()
                 assert rows, "intent must be durable before dispatch"
             mode = self.failure.get(action)
+            if action == "playlist-cloud" and self.cloud_status != "uploaded":
+                return subprocess.CompletedProcess(
+                    command, 1, "", "SC2AM_NOT_STARTED: The track is no longer cloud-ready."
+                )
             if mode == "before":
                 return subprocess.CompletedProcess(
                     command, 1, "", "SC2AM_NOT_STARTED: Target changed"
@@ -665,6 +680,19 @@ def test_ensure_playlist_never_creates_for_ambiguous_names(monkeypatch, tmp_path
     run.assert_not_called()
 
 
+def test_ensure_playlist_never_creates_after_cloud_checked_library_changes(
+    monkeypatch, tmp_path, music_double
+):
+    monkeypatch.setattr(Manager, "get_playlists", lambda: (True, [], ""))
+    music_double.library = "D" * 16
+
+    target, error = Manager.ensure_playlist("Fetzt", tmp_path, library_id=LIBRARY)
+
+    assert target is None
+    assert "Library changed" in error
+    assert not music_double.mutations
+
+
 def test_ensure_playlist_respects_download_directory_music_lock(monkeypatch, tmp_path):
     listing = Mock()
     monkeypatch.setattr(Manager, "get_playlists", listing)
@@ -687,6 +715,86 @@ def test_failed_mutation_reports_stage_file_and_reconciliation(track, music_doub
     assert "rerun the same command to reconcile" in result.message
     assert "Privacy & Security" not in result.message
     assert pending_records(track)
+
+
+@pytest.fixture
+def cloud_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0, sleeps=[])
+
+    def sleep(seconds):
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(music, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
+def test_cloud_wait_reuses_confirmed_track_before_playlist_mutation(
+    track, music_double, cloud_clock
+):
+    assert Manager.open_file_with_music(track)[0]
+    music_double.cloud_responses = ["unknown", "not uploaded", "uploaded"]
+    cloud_track, error = Manager.wait_for_cloud_track(track, 5)
+    assert cloud_track == music.CloudTrack(LIBRARY, TRACK)
+    assert not error
+    assert cloud_clock.sleeps == [2, 2]
+    assert music_double.cloud_timeouts == [5, 3, 1]
+    assert music_double.mutations == ["import"]
+    target, _ = Manager.resolve_playlist("Roadtrip")
+    assert Manager.add_to_resolved_playlist_result(track, target, cloud_track=cloud_track).success
+    assert music_double.mutations == ["import", "playlist-cloud"]
+    assert not pending_records(track)
+
+
+@pytest.mark.parametrize("status", ["unknown", "ineligible"])
+def test_cloud_wait_leaves_unready_track_imported(track, music_double, cloud_clock, status):
+    assert Manager.open_file_with_music(track)[0]
+    music_double.cloud_status = status
+    cloud_track, error = Manager.wait_for_cloud_track(track, 5)
+    assert cloud_track is None
+    assert status in error
+    assert cloud_clock.sleeps == ([2, 2, 1] if status == "unknown" else [])
+    assert music_double.mutations == ["import"]
+    assert not pending_records(track)
+
+
+def test_last_cloud_probe_timeout_reports_overall_wait_expired(
+    track, music_double, cloud_clock, monkeypatch
+):
+    assert Manager.open_file_with_music(track)[0]
+    music_double.cloud_responses = ["unknown", "not uploaded"]
+    run = music_double.run
+
+    def time_out_last_probe(command, **kwargs):
+        if command[-2] == "cloud" and not music_double.cloud_responses:
+            cloud_clock.now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(music.subprocess, "run", time_out_last_probe)
+    cloud_track, error = Manager.wait_for_cloud_track(track, 5)
+
+    assert cloud_track is None
+    assert error == "Music did not finish synchronizing within 5s (status: not uploaded)."
+    assert music_double.mutations == ["import"]
+    assert not pending_records(track)
+
+
+def test_unready_track_at_mutation_can_resume_safely(track, music_double, cloud_clock):
+    assert Manager.open_file_with_music(track)[0]
+    cloud_track, _ = Manager.wait_for_cloud_track(track, 5)
+    target, _ = Manager.resolve_playlist("Roadtrip")
+    music_double.cloud_status = "unknown"
+
+    result = Manager.add_to_resolved_playlist_result(track, target, cloud_track=cloud_track)
+
+    assert not result.success and result.imported
+    assert "no longer cloud-ready" in result.message
+    assert not music_double.member
+    assert not pending_records(track)
+    music_double.cloud_status = "uploaded"
+    assert Manager.add_to_resolved_playlist_result(track, target, cloud_track=cloud_track).success
+    assert music_double.mutations == ["import", "playlist-cloud", "playlist-cloud"]
 
 
 @pytest.mark.parametrize(

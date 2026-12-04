@@ -47,6 +47,14 @@ on run argv
         if actionName is "resolve" or actionName is "ensure" then
             return libraryID & "||" & playlistID & "|0"
         end if
+        if actionName is "cloud" then
+            set cloudTracks to every file track of libraryPlaylist whose persistent ID is knownTrackID
+            if (count of cloudTracks) is not 1 then
+                error "SC2AM_NOT_STARTED: The confirmed track is unavailable in Music."
+            end if
+            set trackStatus to (cloud status of item 1 of cloudTracks) as text
+            return libraryID & "|" & knownTrackID & "||0|" & trackStatus
+        end if
         set matchingTracks to {}
         if knownTrackID is not "" then
             set matchingTracks to every file track of libraryPlaylist whose persistent ID is knownTrackID
@@ -64,6 +72,18 @@ on run argv
         end if
         if (count of matchingTracks) is greater than 1 then
             error "SC2AM_NOT_STARTED: Multiple library tracks match this source. Resolve duplicates in Music before retrying."
+        end if
+        if actionName is "playlist-cloud" then
+            if (count of matchingTracks) is 0 then
+                error "SC2AM_NOT_STARTED: The confirmed track is unavailable in Music."
+            end if
+            set confirmedTrack to item 1 of matchingTracks
+            if persistent ID of confirmedTrack is not knownTrackID then
+                error "SC2AM_NOT_STARTED: The confirmed track changed. Rerun to check its cloud status."
+            end if
+            if (cloud status of confirmedTrack) is not in {uploaded, matched, purchased, subscription} then
+                error "SC2AM_NOT_STARTED: The track is no longer cloud-ready. Rerun after Music synchronizes it."
+            end if
         end if
         if (count of matchingTracks) is 0 and actionName is "import" then
             set importedTracks to add sourceFile to libraryPlaylist
@@ -83,7 +103,7 @@ on run argv
             set trackID to persistent ID of libraryTrack
             if targetPlaylist is not "" then
                 set memberTracks to every track of destinationPlaylist whose persistent ID is trackID
-                if (count of memberTracks) is 0 and actionName is "playlist" then
+                if (count of memberTracks) is 0 and (actionName is "playlist" or actionName is "playlist-cloud") then
                     duplicate libraryTrack to destinationPlaylist
                     set memberTracks to every track of destinationPlaylist whose persistent ID is trackID
                 end if
