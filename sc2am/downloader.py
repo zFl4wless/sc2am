@@ -6,6 +6,7 @@ Handles downloading audio from various platforms using yt-dlp.
 import logging
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple
@@ -20,6 +21,26 @@ from .logger import DIAGNOSTIC_HINT
 from .validator import URLValidator
 
 logger = logging.getLogger(__name__)
+YT_DLP_COMMAND = (sys.executable, "-m", "yt_dlp")
+
+
+def yt_dlp_version() -> str:
+    """Check that the yt-dlp module used for downloads can actually start."""
+    install = "Install or repair it in this Python environment with 'python -m pip install yt-dlp'."
+    try:
+        result = subprocess.run(
+            [*YT_DLP_COMMAND, "--ignore-config", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Could not run yt-dlp. {install}") from exc
+    version = result.stdout.strip()
+    if result.returncode or not version:
+        logger.debug("yt-dlp version check failed (%s): %s", result.returncode, result.stderr)
+        raise RuntimeError(f"Could not run yt-dlp. {install}")
+    return version
 
 
 class Downloader:
@@ -76,9 +97,9 @@ class Downloader:
 
     @staticmethod
     def _check_dependencies() -> None:
-        """Check that yt-dlp and the FFmpeg tools required for MP3 extraction exist."""
+        """Check yt-dlp in this Python environment and the FFmpeg tools on PATH."""
+        yt_dlp_version()
         for executable, install_command in (
-            ("yt-dlp", "pip install yt-dlp"),
             ("ffmpeg", "brew install ffmpeg"),
             ("ffprobe", "brew install ffmpeg"),
         ):
@@ -186,7 +207,7 @@ class Downloader:
         output_template = str(self.download_dir.resolve() / "%(title)s [%(id)s].%(ext)s")
 
         cmd = [
-            "yt-dlp",
+            *YT_DLP_COMMAND,
             "--ignore-config",
             "--no-playlist",
             "--format",
@@ -347,7 +368,7 @@ class Downloader:
             return False, None, message
 
         cmd = [
-            "yt-dlp",
+            *YT_DLP_COMMAND,
             "--ignore-config",
             "--dump-single-json",
             "--flat-playlist",

@@ -37,6 +37,8 @@ def setup_logging(log_level: str = "INFO", log_file: Optional[Path] = None) -> l
     console_handler.setLevel(
         logging.DEBUG if requested_level == logging.DEBUG else max(requested_level, logging.WARNING)
     )
+    if requested_level != logging.DEBUG:
+        console_handler.addFilter(lambda record: not getattr(record, "diagnostic_only", False))
     console_formatter = logging.Formatter("%(levelname)s: %(message)s")
     console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)

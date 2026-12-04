@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 from click.testing import CliRunner
 
 import main
@@ -7,15 +10,17 @@ def _doctor_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(main.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(main.platform, "release", lambda: "test-release")
     monkeypatch.setattr(main.platform, "python_version", lambda: "3.12.1")
-    monkeypatch.setattr(main.importlib.metadata, "version", lambda _: "2026.7.4")
-    monkeypatch.setattr(main.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(
-        main.subprocess,
-        "run",
-        lambda command, **_: type(
-            "Result", (), {"stdout": f"{command[0]} version 8.0", "stderr": "", "returncode": 0}
-        )(),
+        main.shutil, "which", lambda name: None if name == "yt-dlp" else f"/usr/bin/{name}"
     )
+
+    def run(command, **_):
+        if command[0] == sys.executable:
+            assert command == [sys.executable, "-m", "yt_dlp", "--ignore-config", "--version"]
+            return subprocess.CompletedProcess(command, 0, "2026.7.4\n", "")
+        return subprocess.CompletedProcess(command, 0, f"{command[0]} version 8.0", "")
+
+    monkeypatch.setattr(main.subprocess, "run", run)
     monkeypatch.setattr(
         main.Path,
         "exists",
@@ -54,6 +59,23 @@ def test_doctor_returns_one_for_missing_tools_and_non_macos(monkeypatch, tmp_pat
     assert "WARN: ffmpeg: not found on PATH" in result.output
     assert "Music.app: available only on macOS" in result.output
     assert "Doctor: issues found." in result.output
+
+
+def test_doctor_reports_failure_to_start_yt_dlp_module(monkeypatch, tmp_path):
+    _doctor_environment(monkeypatch, tmp_path)
+    original_run = main.subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] == sys.executable:
+            return subprocess.CompletedProcess(command, 1, "", "No module named yt_dlp")
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    result = CliRunner().invoke(main.cli, ["doctor"])
+
+    assert result.exit_code == 1, result.output
+    assert "WARN: yt-dlp: Could not run yt-dlp." in result.output
+    assert "python -m pip install yt-dlp" in result.output
 
 
 def test_doctor_does_not_write_logs_or_touch_music(monkeypatch, tmp_path):

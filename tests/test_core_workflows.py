@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -49,10 +50,12 @@ def test_downloader_classifies_all_user_facing_error_categories(stderr, expected
 
 
 def test_downloader_rejects_missing_yt_dlp(monkeypatch, tmp_path):
-    monkeypatch.setattr(downloader_module.shutil, "which", lambda _: None)
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, "", "No module named yt_dlp"))
+    monkeypatch.setattr(downloader_module.subprocess, "run", run)
 
-    with pytest.raises(RuntimeError, match="yt-dlp is not installed"):
+    with pytest.raises(RuntimeError, match="Could not run yt-dlp"):
         Downloader(tmp_path)
+    assert run.call_args.args[0] == [sys.executable, "-m", "yt_dlp", "--ignore-config", "--version"]
 
 
 @pytest.mark.parametrize(
@@ -60,6 +63,7 @@ def test_downloader_rejects_missing_yt_dlp(monkeypatch, tmp_path):
     [("ffmpeg", "brew install ffmpeg"), ("ffprobe", "brew install ffmpeg")],
 )
 def test_downloader_rejects_missing_ffmpeg_tools(monkeypatch, tmp_path, missing, install_command):
+    monkeypatch.setattr(downloader_module, "yt_dlp_version", lambda: "2026.7.4")
     monkeypatch.setattr(
         downloader_module.shutil,
         "which",
@@ -162,7 +166,7 @@ def test_downloader_embeds_available_metadata_and_uses_yt_dlp_output(
     assert message == "Downloaded: night-drive.mp3 (metadata embedded)"
     downloader.metadata_writer.write_to_file.assert_called_once_with(track_path, track_info)
     command = run_mock.call_args.args[0]
-    assert command[:3] == ["yt-dlp", "--ignore-config", "--no-playlist"]
+    assert command[:5] == [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist"]
     assert "after_move:%(filepath)j" in command
     assert "--no-overwrites" in command
     assert command[-2] == "--load-info-json"
@@ -603,14 +607,14 @@ def test_get_playlists_surfaces_automation_failure(monkeypatch):
     monkeypatch.setattr(
         AppleMusicManager,
         "_run_osascript",
-        lambda *args, **kwargs: (False, Mock(), "Not authorised"),
+        lambda *args, **kwargs: (False, Mock(), "Not authorised (-1743)"),
     )
 
     success, playlists, message = AppleMusicManager.get_playlists()
 
     assert (success, playlists) == (False, [])
-    assert "Not authorised" in message
-    assert "Automation permissions" in message
+    assert "macOS denied control of Music.app (-1743)" in message
+    assert "Privacy & Security > Automation" in message
 
 
 def test_add_to_playlist_stops_when_playlist_name_is_blank(monkeypatch, tmp_path):
@@ -714,7 +718,7 @@ def test_playlist_target_validation_errors_are_actionable(monkeypatch, tmp_path,
     success, message = AppleMusicManager.add_to_playlist(file_path, "Road, Trip")
 
     assert success is False
-    assert "Could not confirm the Music import" in message
+    assert "Could not prepare playlist" in message
     assert error in message
     assert run_mock.call_count == 2
     sleep_mock.assert_not_called()

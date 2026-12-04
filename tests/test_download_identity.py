@@ -39,7 +39,7 @@ def local_downloads(tmp_path, monkeypatch):
 
     def run(command, **kwargs):
         assert json.loads(Path(command[-1]).read_text())["id"] in {"101", "202"}
-        options = yt_dlp.parse_options(command[1:]).ydl_opts
+        options = yt_dlp.parse_options(command[3:]).ydl_opts
         # Exercise real file downloads/reuse and after_move output, without FFmpeg
         # or network access. Audio conversion and SoundCloud extraction are out of scope.
         options.update(enable_file_urls=True, postprocessors=[], noupdate=True)

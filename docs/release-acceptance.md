@@ -59,6 +59,7 @@ the iPhone.
 | Interrupted network transfer fails safely; retry does not import a partial file or duplicate a track | NOT TESTED |  |
 | A representative long track downloads and imports completely; duration and file size recorded | NOT TESTED |  |
 | Sync Library: cloud status reaches Matched or Uploaded, then the track appears on the test iPhone | NOT TESTED |  |
+| Sync Library: fresh batch import with `--wait-for-cloud` creates a playlist that appears with all titles in order on the test iPhone | NOT TESTED | If a track is deferred, repeat after Music reports it ready and check for duplicate library tracks or entries. |
 | Sync Library: downloaded track plays on iPhone with Wi-Fi and cellular data disabled | NOT TESTED |  |
 | Finder route: selected track syncs to the test iPhone and plays offline | NOT TESTED |  |
 | CarPlay: Music finds and plays the track; offline playback works for a downloaded/synced copy | NOT TESTED |  |
@@ -68,6 +69,18 @@ For the cloud route, record whether Apple marks the track **Matched** or
 sync time. If the file is over Apple's documented 200 MB cloud limit or the
 library has reached 100,000 songs, record that condition and mark the cloud row
 **N/A** only with the reason; the Finder route can be checked separately.
+
+## Playlist resume regression check
+
+On 2026-12-04, a live one-track test used
+[Convergence by Scott Buckley (CC BY 4.0)](https://www.scottbuckley.com.au/2026/04/new-library-track-convergence/)
+with `batch --create-playlists --wait-for-cloud 120 --strict-import --no-open`.
+The first run timed out with the track's cloud status still unknown, kept the
+confirmed local import, and deferred playlist creation. After a manual cloud
+library update, the same command reused the MP3 and library track, observed
+**Matched**, and created one playlist with one member. The user confirmed the
+playlist and track on the iPhone. The isolated release candidate check remains
+open.
 
 ## Release decision
 

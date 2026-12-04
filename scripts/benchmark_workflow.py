@@ -31,7 +31,7 @@ class ExternalDouble:
 
     def run(self, command, **kwargs):
         time.sleep(self.command_delay)
-        if command[0] == "yt-dlp":
+        if command[0] == "yt-dlp" or command[1:3] == ["-m", "yt_dlp"]:
             self.counts["yt_dlp_processes"] += 1
             metadata = "--dump-single-json" in command
             reused = "--load-info-json" in command
