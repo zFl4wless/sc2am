@@ -8,7 +8,7 @@ Apple Music playlists. SC2AM is a command-line tool for Mac users: give it a
 single track link you have permission to download, and it downloads a tagged
 MP3, imports it into Music.app and optionally adds it to a playlist you choose.
 
-**Start here:** [Install v2.1.1](#end-user-installation-on-macos) ·
+**Start here:** [Install SC2AM](#end-user-installation-on-macos) ·
 [Mac → iPhone, offline & CarPlay setup](docs/macos-setup.md) ·
 [Watch the 36-second demo](docs/demo/product-film/sc2am-product-film.mp4)
 
@@ -75,13 +75,12 @@ and user-facing changes are tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
 ### End-user installation on macOS
 
-This install path uses the `v2.1.1` GitHub wheel from the
-[release page](https://github.com/zFl4wless/sc2am/releases/tag/v2.1.1);
-confirm that its wheel asset is visible before running these commands.
-See the [release notes](docs/releases/v2.1.1.md).
-It requires macOS, Python 3.10 or newer, and Homebrew for the external `ffmpeg` and `ffprobe`
-programs. Music.app is needed when importing tracks; a real download also needs
-network access.
+Use these commands once the `v2.2.0` wheel is visible on the
+[v2.2.0 release page](https://github.com/zFl4wless/sc2am/releases/tag/v2.2.0).
+Until then, use the [latest published release](https://github.com/zFl4wless/sc2am/releases/latest).
+See the [changelog](CHANGELOG.md#220---2026-12-04) for what's included in v2.2.0.
+Installation requires macOS, Python 3.10 or newer, and Homebrew for `ffmpeg` and
+`ffprobe`. Downloads need network access and imports need Music.app.
 
 ```bash
 brew install ffmpeg
@@ -90,7 +89,7 @@ cd sc2am
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install \
-  "https://github.com/zFl4wless/sc2am/releases/download/v2.1.1/sc2am-2.1.1-py3-none-any.whl"
+  "https://github.com/zFl4wless/sc2am/releases/download/v2.2.0/sc2am-2.2.0-py3-none-any.whl"
 sc2am doctor
 sc2am download "https://soundcloud.com/artist/track"
 ```
@@ -100,17 +99,13 @@ environment. Do not also install `requirements.txt`; it is a compatibility
 wrapper around the same project dependencies. Follow [macOS setup](docs/macos-setup.md)
 for prerequisites and Music.app permissions before the first real download.
 The `doctor` check reports missing prerequisites without changing Music.
-Version 2.1.0 adds share links, safe repeat/resume and `--strict-import`.
-Version 2.1.1 hardens source-marker handling and saved Music track lookup.
-The grouped batch, configuration migration and cloud-wait examples below apply
-to the v2.2.0 candidate in the source checkout.
 
-To upgrade an existing installation from `v2.0.0`, `v2.0.1` or `v2.1.0` to `v2.1.1`,
-activate the same environment and install the released wheel with `--upgrade`:
+To upgrade an existing installation, activate the same environment and install
+the v2.2.0 wheel with `--upgrade` once the asset is visible:
 
 ```bash
 python -m pip install --upgrade \
-  "https://github.com/zFl4wless/sc2am/releases/download/v2.1.1/sc2am-2.1.1-py3-none-any.whl"
+  "https://github.com/zFl4wless/sc2am/releases/download/v2.2.0/sc2am-2.2.0-py3-none-any.whl"
 python -m pip check
 ```
 
