@@ -36,8 +36,11 @@ def test_mutating_subprocess_is_bounded_and_never_replayed(monkeypatch, sleep_mo
     monkeypatch.setattr(apple_music.subprocess, "run", run_mock)
     success, _, message = AppleMusicManager._run_osascript("test", "Importing into Music")
     assert not success
-    assert "This command was not retried" in message
-    assert "Music may already have imported the track" in message
+    if failure == "denied":
+        assert "(-1743)" in message
+    else:
+        assert "This command was not retried" in message
+        assert "Music may already have applied the change" in message
     run_mock.assert_called_once()
     assert run_mock.call_args.kwargs["timeout"] == 30
     sleep_mock.assert_not_called()
@@ -95,7 +98,7 @@ def test_permanent_lookup_failure_is_not_retried(monkeypatch, sleep_mock):
     success, playlists, message = AppleMusicManager.get_playlists()
 
     assert (success, playlists) == (False, [])
-    assert "Not authorised (-1743)" in message
+    assert "macOS denied control of Music.app (-1743)" in message
     run_mock.assert_called_once()
     sleep_mock.assert_not_called()
 

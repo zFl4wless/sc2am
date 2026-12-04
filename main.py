@@ -4,7 +4,6 @@ Command-line interface and main entry point
 """
 
 import logging
-import importlib.metadata
 import os
 import platform
 import shutil
@@ -18,9 +17,9 @@ import click
 
 from sc2am.config_manager import ConfigManager, ConfigurationError, LOG_LEVELS
 from sc2am.logger import DIAGNOSTIC_HINT, setup_logging
-from sc2am.validator import URLValidator
-from sc2am.downloader import Downloader
-from sc2am.apple_music import AppleMusicManager, MusicResult
+from sc2am.validator import BatchTrack, URLValidator
+from sc2am.downloader import Downloader, yt_dlp_version
+from sc2am.apple_music import AppleMusicManager, CloudTrack, MusicResult, PlaylistTarget
 
 
 class ExitCode(IntEnum):
@@ -204,10 +203,36 @@ def cli(ctx: click.Context, config: Optional[Path], log_level: Optional[str]):
     ctx.obj["overrides"] = {"log_level": log_level} if log_level is not None else {}
 
 
+def _add_to_playlist(
+    music_manager: AppleMusicManager,
+    file_path: Path,
+    name: str,
+    targets: dict[str, Tuple[Optional[PlaylistTarget], str]],
+    create_playlists: bool,
+    cloud_track: Optional[CloudTrack],
+) -> MusicResult:
+    key = name.lower()
+    if key not in targets:
+        library = {"library_id": cloud_track.library_id} if cloud_track else {}
+        targets[key] = (
+            music_manager.ensure_playlist(name, file_path.parent, **library)
+            if create_playlists
+            else music_manager.resolve_playlist(name, **library)
+        )
+    target, error = targets[key]
+    if target is None:
+        return MusicResult(False, False, f"{error} MP3 retained at {file_path}.")
+    if cloud_track:
+        return music_manager.add_to_resolved_playlist_result(
+            file_path, target, cloud_track=cloud_track
+        )
+    return music_manager.add_to_resolved_playlist_result(file_path, target)
+
+
 def _run_tracks(
     cfg,
     logger,
-    urls: Tuple[str, ...],
+    tracks: Tuple[BatchTrack, ...],
     playlist: Optional[str],
     no_open: Optional[bool],
     continue_on_error: Optional[bool],
@@ -215,13 +240,21 @@ def _run_tracks(
     input_errors: Optional[list] = None,
     numbered: bool = False,
     strict_import: bool = False,
+    create_playlists: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ) -> None:
     """Apply one workflow to single URLs, multiple URLs, and batch files."""
     effective_continue = (
         getattr(cfg, "continue_on_error", False) if continue_on_error is None else continue_on_error
     )
     open_music = cfg.open_music_app if no_open is None else not no_open
-    playlist_name = _resolve_playlist_name(cfg, playlist)
+    default_playlist = _resolve_playlist_name(cfg, playlist)
+    any_playlist = any(track.playlist or default_playlist for track in tracks)
+    if wait_for_cloud and not any_playlist:
+        raise _ClickExceptionWithExitCode(
+            "--wait-for-cloud needs a target playlist. Set --playlist or add batch headings.",
+            int(ExitCode.USAGE),
+        )
     failed_items = list(input_errors or [])
     succeeded = 0
     music_counts = dict(
@@ -229,21 +262,24 @@ def _run_tracks(
         imported=0,
         playlist_requested=0,
         playlist_added=0,
-        import_enabled=int(bool(open_music or playlist_name)),
-        playlist_enabled=int(bool(playlist_name)),
+        import_enabled=int(bool(open_music or any_playlist)),
+        playlist_enabled=int(any_playlist),
     )
     music_errors = []
     downloader = None
     music_manager = None
-    playlist_resolved = False
-    playlist_target = None
-    playlist_error = ""
+    playlist_targets: dict[str, Tuple[Optional[PlaylistTarget], str]] = {}
+    deferred_playlists = set()
     exit_code = ExitCode.ERROR if failed_items else ExitCode.SUCCESS
 
     try:
-        for index, url in enumerate(urls, 1):
-            label = _track_label(index, len(urls)) if numbered or len(urls) > 1 else _track_label()
-            if numbered or len(urls) > 1:
+        for index, (url, heading) in enumerate(tracks, 1):
+            playlist_name = heading or default_playlist
+            import_first = open_music or bool(playlist_name and wait_for_cloud)
+            label = (
+                _track_label(index, len(tracks)) if numbered or len(tracks) > 1 else _track_label()
+            )
+            if numbered or len(tracks) > 1:
                 click.echo(f"\n{'─' * 50}")
                 click.echo(f"{label}: Processing {url}")
             logger.info(f"Processing URL: {url}")
@@ -264,15 +300,23 @@ def _run_tracks(
             _track_status(logger, label, f"OK: Valid {message} URL", fg="green")
             if dry_run:
                 _track_status(logger, label, "DRY-RUN: Would download track", fg="yellow")
-                if open_music:
+                if import_first:
                     _track_status(
                         logger, label, "DRY-RUN: Would import into Apple Music", fg="yellow"
                     )
                 if playlist_name:
+                    creation = " (create if missing)" if create_playlists else ""
+                    if wait_for_cloud:
+                        _track_status(
+                            logger,
+                            label,
+                            f"DRY-RUN: Would wait up to {wait_for_cloud}s for Music cloud status before playlist addition.",
+                            fg="yellow",
+                        )
                     _track_status(
                         logger,
                         label,
-                        f"DRY-RUN: Would add to playlist '{playlist_name}'",
+                        f"DRY-RUN: Would add to playlist '{playlist_name}'{creation}",
                         fg="yellow",
                     )
                 succeeded += 1
@@ -308,7 +352,7 @@ def _run_tracks(
                 music_counts["import_requested"] += 1
                 if music_manager is None:
                     music_manager = AppleMusicManager()
-                if open_music:
+                if import_first:
                     _track_status(logger, label, "Importing into Apple Music...")
                     success, message = music_manager.open_file_with_music(file_path)
                     imported = success
@@ -321,25 +365,50 @@ def _run_tracks(
                         level="info" if success else "warning",
                     )
                 if playlist_name:
-                    _track_status(logger, label, f"Adding to playlist '{playlist_name}'...")
                     music_counts["playlist_requested"] += 1
-                    if not playlist_resolved:
-                        playlist_target, playlist_error = music_manager.resolve_playlist(
-                            playlist_name
-                        )
-                        playlist_resolved = True
-                    result = (
-                        music_manager.add_to_resolved_playlist_result(file_path, playlist_target)
-                        if playlist_target is not None
-                        else MusicResult(False, False, playlist_error)
+                    cloud_track = None
+                    name_key = playlist_name.lower()
+                    deferred = name_key in deferred_playlists
+                    cloud_error = (
+                        "An earlier track for this playlist is still pending."
+                        if deferred
+                        else "The local import could not be confirmed."
                     )
+                    if wait_for_cloud and imported and not deferred:
+                        _track_status(
+                            logger,
+                            label,
+                            f"Waiting up to {wait_for_cloud}s for Music cloud status...",
+                        )
+                        cloud_track, cloud_error = music_manager.wait_for_cloud_track(
+                            file_path, wait_for_cloud
+                        )
+                    if wait_for_cloud and cloud_track is None:
+                        result = MusicResult(
+                            False,
+                            imported,
+                            f"Playlist '{playlist_name}' deferred. {cloud_error} MP3 retained at "
+                            f"{file_path}. Rerun the same command after checking Music.app.",
+                        )
+                    else:
+                        _track_status(logger, label, f"Adding to playlist '{playlist_name}'...")
+                        result = _add_to_playlist(
+                            music_manager,
+                            file_path,
+                            playlist_name,
+                            playlist_targets,
+                            create_playlists,
+                            cloud_track,
+                        )
                     success, message = result.success, result.message
                     imported = imported or result.imported
-                    if not open_music:
+                    if not import_first:
                         import_error = message
                     playlist_ok = success
                     music_counts["playlist_added"] += int(success)
                     if not success:
+                        if wait_for_cloud:
+                            deferred_playlists.add(name_key)
                         music_errors.append((url, "playlist", message))
                     _track_status(
                         logger,
@@ -400,6 +469,12 @@ def _track_options(command):
                 help="Return exit code 1 for failed/unconfirmed Music imports or playlist actions; honors stop/continue-on-error.",
             ),
             click.option(
+                "--wait-for-cloud",
+                type=click.IntRange(1, 3600),
+                metavar="SECONDS",
+                help="Wait for each track's cloud status before adding it to a playlist.",
+            ),
+            click.option(
                 "--dry-run",
                 is_flag=True,
                 help="Validate and preview without downloads, file writes, or Music actions.",
@@ -433,24 +508,27 @@ def download(
     continue_on_error: Optional[bool],
     dry_run: bool = False,
     strict_import: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ):
     """Download one or more SoundCloud track URLs and import them into Apple Music."""
     state = _track_context(ctx, dry_run, playlist, no_open, continue_on_error)
     _run_tracks(
         state["config"],
         state["logger"],
-        urls,
+        tuple(BatchTrack(url) for url in urls),
         playlist,
         no_open,
         continue_on_error,
         dry_run,
         strict_import=strict_import,
+        wait_for_cloud=wait_for_cloud,
     )
 
 
 @cli.command()
 @click.argument("batch_file", type=click.Path(exists=True, dir_okay=False, readable=True))
 @_track_options
+@click.option("--create-playlists", is_flag=True, help="Create missing batch playlists in Music.")
 @click.pass_context
 def batch(
     ctx: click.Context,
@@ -460,15 +538,18 @@ def batch(
     dry_run: bool = False,
     no_open: Optional[bool] = None,
     strict_import: bool = False,
+    create_playlists: bool = False,
+    wait_for_cloud: Optional[int] = None,
 ):
-    """Process a UTF-8 file of URLs, one per line. Blank lines and # comments are ignored.
+    """Process a UTF-8 file of URLs with optional 'Playlist name:' headings.
 
-    Invalid lines abort before downloading unless --continue-on-error is enabled.
+    Blank lines and # comments are ignored. Invalid lines abort unless
+    --continue-on-error is enabled.
     """
     state = _track_context(ctx, dry_run, playlist, no_open, continue_on_error)
     cfg, logger = state["config"], state["logger"]
     effective_continue = cfg.continue_on_error if continue_on_error is None else continue_on_error
-    _, urls, errors = URLValidator.validate_batch_file(batch_file)
+    tracks, errors = URLValidator.parse_batch_file(batch_file)
     for line_num, error in errors:
         click.secho(f"ERROR: Line {line_num}: {error}", fg="red", err=True)
         logger.error(f"Line {line_num}: {error}")
@@ -478,7 +559,7 @@ def batch(
             "Batch file could not be read. Check the path, permissions, and UTF-8 encoding.",
             exit_code=int(ExitCode.USAGE),
         )
-    if not urls:
+    if not tracks:
         _exit_with_error(
             logger, "No valid URLs found in batch file.", exit_code=int(ExitCode.USAGE)
         )
@@ -488,11 +569,15 @@ def batch(
             "Batch file validation failed. Fix the reported lines or use --continue-on-error to skip invalid URLs.",
             exit_code=int(ExitCode.USAGE),
         )
-    click.secho(f"OK: Found {len(urls)} valid URL(s)", fg="green")
+    if playlist is not None and any(track.playlist for track in tracks):
+        raise _ClickExceptionWithExitCode(
+            "Batch playlist headings cannot be combined with --playlist.", int(ExitCode.USAGE)
+        )
+    click.secho(f"OK: Found {len(tracks)} valid URL(s)", fg="green")
     _run_tracks(
         cfg,
         logger,
-        tuple(urls),
+        tuple(tracks),
         playlist,
         no_open,
         continue_on_error,
@@ -500,6 +585,8 @@ def batch(
         input_errors=[(f"line {line}", error) for line, error in errors],
         numbered=True,
         strict_import=strict_import,
+        create_playlists=create_playlists,
+        wait_for_cloud=wait_for_cloud,
     )
 
 
@@ -516,14 +603,12 @@ def doctor(ctx: click.Context) -> None:
     click.echo(f"Python: {platform.python_version()}")
     checks_ok = True
 
-    for distribution in ("yt-dlp",):
-        try:
-            version = importlib.metadata.version(distribution)
-            checks_ok &= _doctor_check(distribution, True, version)
-        except importlib.metadata.PackageNotFoundError:
-            checks_ok &= _doctor_check(
-                distribution, False, "not installed; install with: pip install yt-dlp"
-            )
+    try:
+        version = yt_dlp_version()
+    except RuntimeError as exc:
+        checks_ok &= _doctor_check("yt-dlp", False, str(exc))
+    else:
+        checks_ok &= _doctor_check("yt-dlp", True, version)
     for tool in ("ffmpeg", "ffprobe"):
         location = shutil.which(tool)
         if location is None:
@@ -643,6 +728,29 @@ def config_show(ctx: click.Context):
     click.echo(f"Log Level:           {cfg.log_level}")
     click.echo(f"Log File:            {cfg.log_file or '(console only)'}")
     click.echo("=" * 50)
+
+
+@config.command("migrate")
+@click.option("--dry-run", is_flag=True, help="Show obsolete settings without writing files.")
+@click.pass_context
+def config_migrate(ctx: click.Context, dry_run: bool) -> None:
+    """Remove obsolete settings from the selected YAML file and save a backup."""
+    target = (ctx.obj.get("config_path") or ConfigManager.CONFIG_FILE).expanduser()
+    try:
+        removed, backup = ConfigManager.migrate(target, dry_run=dry_run)
+    except ConfigurationError as exc:
+        raise _ClickExceptionWithExitCode(str(exc), int(ExitCode.USAGE)) from exc
+    except OSError as exc:
+        raise click.ClickException(
+            f"Could not migrate configuration file: {target}. Check the path and permissions."
+        ) from exc
+    if not removed:
+        click.echo(f"No obsolete settings found in {target}.")
+    elif dry_run:
+        click.echo(f"DRY-RUN: Would remove obsolete settings: {', '.join(removed)}")
+    else:
+        click.echo(f"Migrated {target}. Removed obsolete settings: {', '.join(removed)}")
+        click.echo(f"Original configuration saved to {backup}")
 
 
 def main():

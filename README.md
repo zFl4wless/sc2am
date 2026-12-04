@@ -8,7 +8,7 @@ Apple Music playlists. SC2AM is a command-line tool for Mac users: give it a
 single track link you have permission to download, and it downloads a tagged
 MP3, imports it into Music.app and optionally adds it to a playlist you choose.
 
-**Start here:** [Install v2.1.1](#end-user-installation-on-macos) ·
+**Start here:** [Install SC2AM](#end-user-installation-on-macos) ·
 [Mac → iPhone, offline & CarPlay setup](docs/macos-setup.md) ·
 [Watch the 36-second demo](docs/demo/product-film/sc2am-product-film.mp4)
 
@@ -75,13 +75,12 @@ and user-facing changes are tracked in [`CHANGELOG.md`](CHANGELOG.md).
 
 ### End-user installation on macOS
 
-This install path uses the `v2.1.1` GitHub wheel from the
-[release page](https://github.com/zFl4wless/sc2am/releases/tag/v2.1.1);
-confirm that its wheel asset is visible before running these commands.
-See the [release notes](docs/releases/v2.1.1.md).
-It requires macOS, Python 3.10 or newer, and Homebrew for the external `ffmpeg` and `ffprobe`
-programs. Music.app is needed when importing tracks; a real download also needs
-network access.
+Use these commands once the `v2.2.0` wheel is visible on the
+[v2.2.0 release page](https://github.com/zFl4wless/sc2am/releases/tag/v2.2.0).
+Until then, use the [latest published release](https://github.com/zFl4wless/sc2am/releases/latest).
+See the [changelog](CHANGELOG.md#220---2026-12-04) for what's included in v2.2.0.
+Installation requires macOS, Python 3.10 or newer, and Homebrew for `ffmpeg` and
+`ffprobe`. Downloads need network access and imports need Music.app.
 
 ```bash
 brew install ffmpeg
@@ -90,7 +89,7 @@ cd sc2am
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install \
-  "https://github.com/zFl4wless/sc2am/releases/download/v2.1.1/sc2am-2.1.1-py3-none-any.whl"
+  "https://github.com/zFl4wless/sc2am/releases/download/v2.2.0/sc2am-2.2.0-py3-none-any.whl"
 sc2am doctor
 sc2am download "https://soundcloud.com/artist/track"
 ```
@@ -100,15 +99,13 @@ environment. Do not also install `requirements.txt`; it is a compatibility
 wrapper around the same project dependencies. Follow [macOS setup](docs/macos-setup.md)
 for prerequisites and Music.app permissions before the first real download.
 The `doctor` check reports missing prerequisites without changing Music.
-Version 2.1.0 adds share links, safe repeat/resume and `--strict-import`.
-Version 2.1.1 hardens source-marker handling and saved Music track lookup.
 
-To upgrade an existing installation from `v2.0.0`, `v2.0.1` or `v2.1.0` to `v2.1.1`,
-activate the same environment and install the released wheel with `--upgrade`:
+To upgrade an existing installation, activate the same environment and install
+the v2.2.0 wheel with `--upgrade` once the asset is visible:
 
 ```bash
 python -m pip install --upgrade \
-  "https://github.com/zFl4wless/sc2am/releases/download/v2.1.1/sc2am-2.1.1-py3-none-any.whl"
+  "https://github.com/zFl4wless/sc2am/releases/download/v2.2.0/sc2am-2.2.0-py3-none-any.whl"
 python -m pip check
 ```
 
@@ -116,13 +113,13 @@ For later upgrades, use the wheel URL for the latest published GitHub release;
 its version is part of the asset filename and URL. The GitHub releases page is
 linked from the project's [release notes](https://github.com/zFl4wless/sc2am/releases).
 
-The application upgrade does not remove `~/.sc2am/config.yaml`, downloaded
-tracks, or `<download_dir>/.sc2am/history.sqlite3`. If an old config contains
-settings no longer recognized by this version, keep a backup, remove or correct
-only those settings, and retry `sc2am doctor`. To regenerate defaults, first copy
-the config file and then run `sc2am config init --force`; this replaces only the
-selected YAML file. Never remove the download folder's `.sc2am` directory: it
-contains the journal SC2AM uses to safely resume downloads and imports.
+An application upgrade keeps `~/.sc2am/config.yaml`, downloaded tracks and
+`<download_dir>/.sc2am/history.sqlite3`. With v2.2.0, run
+`sc2am config migrate --dry-run` to preview recognized obsolete settings.
+`sc2am config migrate` backs up the original YAML alongside the selected file
+and keeps its supported setting values. Fix any reported typos or invalid values,
+then run `sc2am doctor` again. Keep the download folder's `.sc2am` directory
+alongside the MP3s for safe retries.
 
 ### Contributor setup
 
@@ -222,6 +219,39 @@ sc2am batch urls.txt --playlist "My Playlist"
 sc2am batch urls.txt --continue-on-error
 ```
 
+To send tracks to several playlists in one run, put a playlist name followed by
+`:` above each group:
+
+```text
+Mashups/Remixes:
+https://soundcloud.com/artist/track1
+https://soundcloud.com/artist/track2
+
+Favorites:
+https://soundcloud.com/artist/track3
+```
+
+```bash
+sc2am batch urls.txt --create-playlists --dry-run
+sc2am batch urls.txt --create-playlists --strict-import
+```
+
+Tracks are processed in file order. Without `--create-playlists`, each named
+playlist must already exist. URLs above the first heading use the configured
+default playlist, if set. Use `--playlist NAME` with a flat list of URLs.
+
+If you use **Sync Library** to get your playlists on an iPhone, use
+`--wait-for-cloud SECONDS` to let Music synchronize each imported track before
+SC2AM adds it to a playlist:
+
+```bash
+sc2am batch urls.txt --create-playlists --wait-for-cloud 120 --strict-import
+```
+
+If Music does not report a ready status in time, SC2AM retains the MP3 and the
+local import. Rerun the same command after Music synchronizes the track. The
+check covers the track's cloud status; confirm the playlist on the iPhone.
+
 ### Configuration
 
 See the [CLI and configuration contract](docs/cli-and-config-contract.md) for the
@@ -229,8 +259,8 @@ complete interface. Precedence is explicit CLI options > environment > selected
 YAML file > defaults. A custom YAML file replaces the default file. Invalid YAML,
 unknown keys, and invalid values are reported instead of silently ignored.
 
-SC2AM ignores external yt-dlp configuration files for both track information and
-audio downloads (`--ignore-config`). Personal yt-dlp settings such as
+SC2AM runs yt-dlp in the same Python environment as SC2AM. Both track information
+and audio downloads use `--ignore-config`. Personal yt-dlp settings such as
 `--skip-download`, download archives, and match filters do not affect SC2AM.
 The SC2AM configuration precedence above remains unchanged.
 
@@ -430,9 +460,13 @@ import. Review logs for private URLs and local paths before sharing them.
 not reproduce download or Music failures. `config show` also does not write a
 log file.
 
-### yt-dlp not found
+### yt-dlp could not start
+
+Activate the Python environment that runs SC2AM, then run:
+
 ```bash
-pip install yt-dlp --upgrade
+python -m pip install --upgrade yt-dlp
+sc2am doctor
 ```
 
 ### Apple Music not opening

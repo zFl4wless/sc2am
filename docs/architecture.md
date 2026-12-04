@@ -53,8 +53,9 @@ without searching for tracks. The library ID scopes recorded references; the
 subsequent lookup prefers the saved track ID for that library, even if comments
 were edited or marker matches are ambiguous. A library track is
 found by a confirmed persistent ID, a stable source marker in its comment, or
-its original file location. Playlist additions duplicate the existing library
-reference only if membership is absent; they do not re-add the MP3.
+its original file location. New imports pass the same resolved file alias used
+for location lookup to Music.app. Playlist additions duplicate the existing
+library reference only if membership is absent; they do not re-add the MP3.
 
 `History` stores evidence in a SQLite journal inside `<download_dir>/.sc2am`.
 Downloaded files are indexed by the validated URL and SoundCloud ID; reuse

@@ -3,12 +3,17 @@ URL validation utilities for sc2am.
 """
 
 import logging
-from typing import List, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+class BatchTrack(NamedTuple):
+    url: str
+    playlist: Optional[str] = None
 
 
 class URLValidator:
@@ -246,19 +251,33 @@ class URLValidator:
             Tuple of (all_valid, valid_urls, errors)
             errors: List of (line_number, error_message)
         """
-        valid_urls = []
+        tracks, errors = URLValidator.parse_batch_file(file_path, allow_playlists=False)
+        return not errors, [track.url for track in tracks], errors
+
+    @staticmethod
+    def parse_batch_file(
+        file_path: str, *, allow_playlists: bool = True
+    ) -> Tuple[List[BatchTrack], List[Tuple[int, str]]]:
+        """Resolve URLs and keep each track's optional playlist heading."""
+        tracks = []
         errors = []
+        playlist = None
 
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, "r", encoding="utf-8-sig") as f:
                 for line_num, line in enumerate(f, 1):
                     line = line.strip()
                     if not line or line.startswith("#"):  # Skip empty lines and comments
                         continue
+                    if allow_playlists and line.endswith(":") and "://" not in line:
+                        name = line[:-1].strip()
+                        if name and "\x00" not in name:
+                            playlist = name
+                            continue
 
                     is_valid, target, platform = URLValidator.resolve_track_url(line)
                     if is_valid:
-                        valid_urls.append(target)
+                        tracks.append(BatchTrack(target, playlist))
                     else:
                         errors.append((line_num, platform))
 
@@ -270,4 +289,4 @@ class URLValidator:
                 (0, "The batch file could not be read. Please check the file and try again.")
             )
 
-        return len(errors) == 0, valid_urls, errors
+        return tracks, errors

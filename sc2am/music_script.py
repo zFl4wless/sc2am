@@ -22,13 +22,17 @@ on run argv
             else
                 set matchingPlaylists to every playlist whose name is targetPlaylist
             end if
-            if (count of matchingPlaylists) is 0 then
-                error "SC2AM_NOT_STARTED: The target playlist is unavailable or was deleted. Check Music.app and run the command again."
-            end if
             if (count of matchingPlaylists) is greater than 1 then
                 error "SC2AM_NOT_STARTED: Multiple playlists have this name. Please rename one or choose a unique playlist name."
             end if
-            set destinationPlaylist to item 1 of matchingPlaylists
+            if (count of matchingPlaylists) is 0 then
+                if actionName is not "ensure" then
+                    error "SC2AM_NOT_STARTED: The target playlist is unavailable or was deleted. Check Music.app and run the command again."
+                end if
+                set destinationPlaylist to make new user playlist with properties {name:targetPlaylist}
+            else
+                set destinationPlaylist to item 1 of matchingPlaylists
+            end if
             if class of destinationPlaylist is not user playlist then
                 error "SC2AM_NOT_STARTED: Choose a regular user playlist that can receive tracks."
             end if
@@ -40,8 +44,16 @@ on run argv
                 error "SC2AM_NOT_STARTED: The target playlist changed. Run the command again."
             end if
         end if
-        if actionName is "resolve" then
+        if actionName is "resolve" or actionName is "ensure" then
             return libraryID & "||" & playlistID & "|0"
+        end if
+        if actionName is "cloud" then
+            set cloudTracks to every file track of libraryPlaylist whose persistent ID is knownTrackID
+            if (count of cloudTracks) is not 1 then
+                error "SC2AM_NOT_STARTED: The confirmed track is unavailable in Music."
+            end if
+            set trackStatus to (cloud status of item 1 of cloudTracks) as text
+            return libraryID & "|" & knownTrackID & "||0|" & trackStatus
         end if
         set matchingTracks to {}
         if knownTrackID is not "" then
@@ -51,14 +63,30 @@ on run argv
             set matchingTracks to every file track of libraryPlaylist whose comment contains sourceMarker
         end if
         if (count of matchingTracks) is 0 then
-            set sourceFile to (POSIX file trackPath) as alias
+            try
+                set sourceFile to (POSIX file trackPath) as alias
+            on error
+                error "SC2AM_NOT_STARTED: The MP3 path could not be resolved. Check that the file exists and can be read."
+            end try
             set matchingTracks to every file track of libraryPlaylist whose location is sourceFile
         end if
         if (count of matchingTracks) is greater than 1 then
             error "SC2AM_NOT_STARTED: Multiple library tracks match this source. Resolve duplicates in Music before retrying."
         end if
+        if actionName is "playlist-cloud" then
+            if (count of matchingTracks) is 0 then
+                error "SC2AM_NOT_STARTED: The confirmed track is unavailable in Music."
+            end if
+            set confirmedTrack to item 1 of matchingTracks
+            if persistent ID of confirmedTrack is not knownTrackID then
+                error "SC2AM_NOT_STARTED: The confirmed track changed. Rerun to check its cloud status."
+            end if
+            if (cloud status of confirmedTrack) is not in {uploaded, matched, purchased, subscription} then
+                error "SC2AM_NOT_STARTED: The track is no longer cloud-ready. Rerun after Music synchronizes it."
+            end if
+        end if
         if (count of matchingTracks) is 0 and actionName is "import" then
-            set importedTracks to add (POSIX file trackPath) to libraryPlaylist
+            set importedTracks to add sourceFile to libraryPlaylist
             if class of importedTracks is list then
                 if (count of importedTracks) is not 1 then error "Import returned no unique track reference."
                 set importedTrack to item 1 of importedTracks
@@ -75,7 +103,7 @@ on run argv
             set trackID to persistent ID of libraryTrack
             if targetPlaylist is not "" then
                 set memberTracks to every track of destinationPlaylist whose persistent ID is trackID
-                if (count of memberTracks) is 0 and actionName is "playlist" then
+                if (count of memberTracks) is 0 and (actionName is "playlist" or actionName is "playlist-cloud") then
                     duplicate libraryTrack to destinationPlaylist
                     set memberTracks to every track of destinationPlaylist whose persistent ID is trackID
                 end if

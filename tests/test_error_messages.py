@@ -412,15 +412,6 @@ class ErrorMessageTests(unittest.TestCase):
 
             batch_cmd = cast(Any, main.batch)
             with (
-                mock.patch.object(
-                    main.URLValidator,
-                    "validate_batch_file",
-                    return_value=(
-                        True,
-                        ["https://soundcloud.com/artist/one", "https://soundcloud.com/artist/two"],
-                        [],
-                    ),
-                ),
                 mock.patch.object(main, "_create_downloader", return_value=downloader),
                 mock.patch.object(apple_music, "AppleMusicManager"),
                 mock.patch.object(click, "secho") as secho_mock,
@@ -464,15 +455,6 @@ class ErrorMessageTests(unittest.TestCase):
 
             batch_cmd = cast(Any, main.batch)
             with (
-                mock.patch.object(
-                    main.URLValidator,
-                    "validate_batch_file",
-                    return_value=(
-                        True,
-                        ["https://soundcloud.com/artist/one", "https://soundcloud.com/artist/two"],
-                        [],
-                    ),
-                ),
                 mock.patch.object(main, "_create_downloader", return_value=downloader),
                 mock.patch.object(apple_music, "AppleMusicManager"),
                 mock.patch.object(click, "secho") as secho_mock,
@@ -595,15 +577,6 @@ class ErrorMessageTests(unittest.TestCase):
 
             batch_cmd = cast(Any, main.batch)
             with (
-                mock.patch.object(
-                    main.URLValidator,
-                    "validate_batch_file",
-                    return_value=(
-                        False,
-                        ["https://soundcloud.com/artist/ok"],
-                        [(1, "Please provide a valid URL.")],
-                    ),
-                ),
                 mock.patch.object(main, "_create_downloader", return_value=downloader),
                 mock.patch.object(apple_music, "AppleMusicManager"),
                 mock.patch.object(click, "secho") as secho_mock,

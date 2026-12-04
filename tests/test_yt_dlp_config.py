@@ -65,7 +65,7 @@ def test_external_config_cannot_skip_metadata_or_audio(tmp_path, monkeypatch, lo
     downloader.metadata_writer.write_to_file.return_value = (True, "OK")
 
     def run(command, **kwargs):
-        monkeypatch.setattr(sys, "argv", command)
+        monkeypatch.setattr(sys, "argv", command[2:])
         options = yt_dlp.parse_options().ydl_opts
         assert "--ignore-config" in command
         assert options["skip_download"] is False
