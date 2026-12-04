@@ -10,7 +10,7 @@ and releases use [Semantic Versioning](https://semver.org/).
 Changes merged after the latest release will be collected here until the next
 release is prepared.
 
-## [2.2.0] - Unreleased
+## [2.2.0] - 2026-12-04
 
 ### Added
 
