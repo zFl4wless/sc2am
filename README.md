@@ -102,6 +102,8 @@ for prerequisites and Music.app permissions before the first real download.
 The `doctor` check reports missing prerequisites without changing Music.
 Version 2.1.0 adds share links, safe repeat/resume and `--strict-import`.
 Version 2.1.1 hardens source-marker handling and saved Music track lookup.
+The grouped batch, configuration migration and cloud-wait examples below apply
+to the v2.2.0 candidate in the source checkout.
 
 To upgrade an existing installation from `v2.0.0`, `v2.0.1` or `v2.1.0` to `v2.1.1`,
 activate the same environment and install the released wheel with `--upgrade`:
@@ -116,8 +118,8 @@ For later upgrades, use the wheel URL for the latest published GitHub release;
 its version is part of the asset filename and URL. The GitHub releases page is
 linked from the project's [release notes](https://github.com/zFl4wless/sc2am/releases).
 
-The application upgrade does not remove `~/.sc2am/config.yaml`, downloaded
-tracks, or `<download_dir>/.sc2am/history.sqlite3`. Run
+An application upgrade keeps `~/.sc2am/config.yaml`, downloaded tracks and
+`<download_dir>/.sc2am/history.sqlite3`. With v2.2.0, run
 `sc2am config migrate --dry-run` to preview recognized obsolete settings.
 `sc2am config migrate` backs up the original YAML alongside the selected file
 and keeps its supported setting values. Fix any reported typos or invalid values,

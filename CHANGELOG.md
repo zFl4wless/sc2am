@@ -10,6 +10,30 @@ and releases use [Semantic Versioning](https://semver.org/).
 Changes merged after the latest release will be collected here until the next
 release is prepared.
 
+## [2.2.0] - Unreleased
+
+### Added
+
+- Batch files can group URLs under playlist headings. `--create-playlists`
+  creates missing playlists, and `--dry-run` previews each track's destination.
+- `sc2am config migrate` backs up an older configuration and removes recognized
+  obsolete settings while retaining supported values. Use `--dry-run` to preview
+  the changes.
+- `--wait-for-cloud SECONDS` waits for Music to report a cloud-ready track before
+  adding it to a playlist. If the wait expires, rerun with the same download
+  directory to reuse the MP3 and confirmed Music import.
+
+### Fixed
+
+- Downloads and `doctor` use the same yt-dlp module in SC2AM's Python
+  environment. A separate yt-dlp executable on `PATH` is no longer needed.
+- Music.app receives a resolved file alias when importing an MP3.
+- Music failure messages identify the failed stage, the retained file and the
+  steps for resuming an incomplete import or playlist addition.
+
+See the [v2.2.0 acceptance record](docs/releases/v2.2.0-acceptance.md) for
+validation and device coverage.
+
 ## [2.1.1] - 2026-10-09
 
 ### Fixed
